@@ -52,6 +52,28 @@ def parent_disk_of(device_or_part: str) -> str:
     return stripped if stripped else name
 
 
+def _source_disks(runner: ToolRunner, source: str) -> set[str]:
+    """Whole disks backing a mount source.
+
+    Handles plain partitions, dm/LUKS/LVM (/dev/mapper/..., /dev/dm-*), md
+    arrays, and the btrfs `[/subvol]` suffix findmnt prints. Falls back to
+    the source name itself when lsblk is unavailable or says nothing.
+    """
+    source = source.split("[", 1)[0]
+    result = runner.run(
+        ["lsblk", "-s", "-n", "-l", "-o", "NAME,TYPE", source], timeout=10
+    )
+    disks: set[str] = set()
+    if result.ok:
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[-1] == "disk":
+                disks.add(fields[0].removeprefix("/dev/"))
+    if disks:
+        return disks
+    return {parent_disk_of(source)}
+
+
 def os_disk_knames(runner: ToolRunner) -> set[str]:
     """Whole-disk knames behind the critical mountpoints and active swap.
     Reads findmnt + /proc/swaps; never raises."""
@@ -61,7 +83,7 @@ def os_disk_knames(runner: ToolRunner) -> set[str]:
         first = result.stdout.strip().splitlines()[:1]
         source = first[0].strip() if first else ""
         if source.startswith("/dev/"):
-            knames.add(parent_disk_of(source))
+            knames.update(_source_disks(runner, source))
     try:
         with open("/proc/swaps", encoding="utf-8", errors="replace") as fh:
             swaps = fh.read()
@@ -70,7 +92,7 @@ def os_disk_knames(runner: ToolRunner) -> set[str]:
     for line in swaps.splitlines()[1:]:
         fields = line.split()
         if fields and fields[0].startswith("/dev/"):
-            knames.add(parent_disk_of(fields[0]))
+            knames.update(_source_disks(runner, fields[0]))
     return knames
 
 

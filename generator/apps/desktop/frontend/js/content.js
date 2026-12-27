@@ -146,6 +146,7 @@ export const TOOL_DOES = {
   overwrite_x: 'Loop multiple overwrite passes with alternating patterns.',
   chaff_create: 'Format temporary filesystem and generate realistic synthetic documents to populate flash wear-leveling and slack areas.',
   chaff_delete: 'Cleanly delete generated chaff files and remove temporary filesystem.',
+  wipe_partitions: 'Erase the partition table and filesystem signatures with wipefs, then ask the kernel to re-read the partition table.',
   verify: 'Sample blocks across the drive to confirm expected zero pattern.',
 };
 
@@ -173,6 +174,7 @@ export const ACTION_DOES = {
 export const OPTION_DOES = {
   verify: 'This option reads a sample of blocks after the last pass. It does not prove the whole disk.',
   unmount: 'This option unmounts this drive\'s partitions, then re-checks before every pass. It will not unmount the OS disk.',
+  partitions: 'Erases the partition table on selected drives before the first step. Applies only to drives that are not mounted and have no active swap.',
 };
 
 export function armDestroy(device) {

@@ -35,6 +35,29 @@ export const api = {
     error: "pkexec exited 126 with no message",
   }),
   wipePlan: answer("wipePlan", { error: "no device" }),
+  toolsCatalog: answer("toolsCatalog", { tools: [], presets: [] }),
+  pipelinePresets: async (...args) => {
+    calls.push("pipelinePresets");
+    if (Object.prototype.hasOwnProperty.call(fixture, "pipelinePresets")) {
+      return fixture.pipelinePresets;
+    }
+    if (fixture.wipePlan) {
+      const plan = fixture.wipePlan;
+      return {
+        targets: [{
+          device: plan.device,
+          model: plan.model,
+          size_bytes: plan.size_bytes,
+          steps: plan.passes || [],
+          notes: plan.notes || [],
+        }],
+        blockers: plan.blockers || [],
+        confirmation: plan.confirmation || { word: "DESTROY", devices: plan.device ? [plan.device] : [] },
+      };
+    }
+    return { targets: [], blockers: ["no plan"] };
+  },
+  pipelinePlan: answer("pipelinePlan", { targets: [], blockers: [] }),
   wipeStart: answer("wipeStart", { ok: false, error: "confirmation mismatch" }),
   wipeAbort: answer("wipeAbort", { ok: true }),
   chaffPreflight: answer("chaffPreflight", { ok: false, error: "preflight failed" }),

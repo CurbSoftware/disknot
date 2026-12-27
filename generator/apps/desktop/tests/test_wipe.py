@@ -8,6 +8,8 @@ cannot (dev_dir points into tmp_path)."""
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -294,6 +296,90 @@ class TestInventory:
         runner = FakeToolRunner(FakeToolRunner.err("lsblk: boom"))
         assert inventory.list_devices(runner) == []
 
+    def test_lsblk_args_do_not_request_children_column(self):
+        node = nvme_disk(
+            children=[
+                {
+                    "name": "nvme1n1p1",
+                    "kname": "nvme1n1p1",
+                    "type": "part",
+                    "size": 10,
+                    "mountpoints": [None],
+                    "fstype": "ext4",
+                    "children": [],
+                }
+            ]
+        )
+        runner = FakeToolRunner(FakeToolRunner.ok(lsblk_result([node])))
+        devices = inventory.list_devices(runner)
+        assert "CHILDREN" not in " ".join(inventory._LSBLK_ARGS)
+        assert runner.calls[0] == inventory._LSBLK_ARGS
+        assert len(devices[0].partitions) == 1
+
+    def test_lsblk_accepts_the_column_list(self):
+        if not shutil.which("lsblk"):
+            pytest.skip("lsblk not installed")
+        result = subprocess.run(
+            inventory._LSBLK_ARGS, capture_output=True, text=True, timeout=15
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_nested_mounts_count_as_mounted(self):
+        # LUKS: disk -> crypt -> mounted filesystem, two levels down
+        node = nvme_disk(
+            children=[
+                {
+                    "name": "nvme1n1p1",
+                    "kname": "nvme1n1p1",
+                    "type": "part",
+                    "size": 10,
+                    "mountpoints": [None],
+                    "fstype": "crypto_LUKS",
+                    "children": [
+                        {
+                            "name": "crypt",
+                            "kname": "dm-0",
+                            "type": "crypt",
+                            "size": 9,
+                            "mountpoints": ["/mnt/secret"],
+                            "fstype": "ext4",
+                            "children": [],
+                        }
+                    ],
+                }
+            ]
+        )
+        runner = FakeToolRunner(FakeToolRunner.ok(lsblk_result([node])))
+        dev = inventory.list_devices(runner)[0]
+        assert dev.mounted
+        assert dev.mountpoints() == ["/mnt/secret"]
+        assert len(dev.partitions) == 2
+
+    def test_whole_disk_mount_is_detected(self):
+        node = nvme_disk(children=[])
+        node["mountpoints"] = ["/mnt/usb"]
+        runner = FakeToolRunner(FakeToolRunner.ok(lsblk_result([node])))
+        dev = inventory.list_devices(runner)[0]
+        assert dev.mounted and dev.mountpoints() == ["/mnt/usb"]
+
+    def test_swap_partition_is_swap_not_mounted(self):
+        node = nvme_disk(
+            children=[
+                {
+                    "name": "nvme1n1p1",
+                    "kname": "nvme1n1p1",
+                    "type": "part",
+                    "size": 10,
+                    "mountpoints": ["[SWAP]"],
+                    "fstype": "swap",
+                    "children": [],
+                }
+            ]
+        )
+        runner = FakeToolRunner(FakeToolRunner.ok(lsblk_result([node])))
+        dev = inventory.list_devices(runner)[0]
+        assert dev.swap and not dev.mounted
+
     def test_enrich_with_nvme(self):
         runner = FakeToolRunner(
             FakeToolRunner.ok(lsblk_result([nvme_disk(model=None)])),
@@ -425,6 +511,48 @@ class TestSafety:
 
     def test_os_disk_knames_from_findmnt(self):
         assert "nvme0n1" in safety.os_disk_knames(os_runner())
+
+    def test_os_disk_resolves_luks_source(self):
+        def respond(argv):
+            if argv[0] == "findmnt":
+                return FakeToolRunner.ok(
+                    "/dev/mapper/cryptroot\n"
+                    if argv[-1] in safety._CRITICAL_MOUNTS
+                    else ""
+                )
+            if argv[0] == "lsblk":
+                return FakeToolRunner.ok("cryptroot crypt\nnvme0n1p3 part\nnvme0n1 disk\n")
+            return FakeToolRunner.ok("")
+
+        class Responder(FakeToolRunner):
+            def run(self, argv, timeout=None):
+                self.calls.append(list(argv))
+                return respond(argv)
+
+        runner = Responder()
+        assert "nvme0n1" in safety.os_disk_knames(runner)
+        dev = make_dev(kname="nvme0n1", path="/dev/nvme0n1")
+        verdict = safety.check_device(dev, runner)
+        assert any("operating system" in b for b in verdict.hard_blockers)
+
+    def test_os_disk_strips_btrfs_subvol_suffix(self):
+        def respond(argv):
+            if argv[0] == "findmnt":
+                return FakeToolRunner.ok(
+                    "/dev/nvme0n1p2[/@]\n" if argv[-1] == "/" else ""
+                )
+            if argv[0] == "lsblk":
+                if argv[-1] == "/dev/nvme0n1p2":
+                    return FakeToolRunner.ok("nvme0n1p2 part\nnvme0n1 disk\n")
+                return FakeToolRunner.ok("")
+            return FakeToolRunner.ok("")
+
+        class Responder(FakeToolRunner):
+            def run(self, argv, timeout=None):
+                self.calls.append(list(argv))
+                return respond(argv)
+
+        assert "nvme0n1" in safety.os_disk_knames(Responder())
 
     def test_os_disk_is_a_hard_block(self):
         dev = make_dev(kname="nvme0n1", path="/dev/nvme0n1")
@@ -572,6 +700,26 @@ class TestPipelinePlan:
         assert "chaff_delete" in tool_ids
         assert "verify" in tool_ids
         assert "laptop_sale" in plan.PRESETS
+
+    def test_wipe_partitions_in_tools_catalog(self):
+        tool_ids = [t["id"] for t in plan.AVAILABLE_TOOLS]
+        assert "wipe_partitions" in tool_ids
+
+    def test_validate_wipe_partitions_clean(self):
+        dev = make_dev(partitions=[inventory.Partition("p1", 1, [])])
+        step = plan.validate_custom_step({"kind": "wipe_partitions"}, dev)
+        assert step.supported and step.detail
+
+    def test_validate_wipe_partitions_refuses_mounted(self):
+        dev = make_dev(partitions=[inventory.Partition("p1", 1, ["/mnt/x"])])
+        step = plan.validate_custom_step({"kind": "wipe_partitions"}, dev)
+        assert not step.supported
+        assert "mounted" in (step.unsupported_reason or "").lower()
+
+    def test_validate_wipe_partitions_refuses_swap(self):
+        step = plan.validate_custom_step({"kind": "wipe_partitions"}, make_dev(swap=True))
+        assert not step.supported
+        assert "swap" in (step.unsupported_reason or "").lower()
 
     def test_laptop_sale_preset_nvme_with_reset(self):
         dev = inventory.DeviceInfo(
@@ -970,6 +1118,72 @@ class TestOrchestrator:
         runner.run = run_fail
         summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
         assert not summary.ok and "unsuccessfully" in summary.errors[0]
+
+    def test_wipe_partitions_runs_wipefs_then_rereadpt(self, tmp_path):
+        cfg, device, _control = self.config(
+            tmp_path, [{"kind": "wipe_partitions"}, {"kind": "zeros"}]
+        )
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
+        summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
+        assert summary.ok, summary.errors
+        wipe = ["wipefs", "-a", str(device)]
+        reread = ["blockdev", "--rereadpt", str(device)]
+        assert wipe in runner.calls and reread in runner.calls
+        assert runner.calls.index(wipe) < runner.calls.index(reread)
+        assert summary.passes_done == [1, 2]
+
+    def test_wipe_partitions_refuses_mounted(self, tmp_path):
+        cfg, device, _control = self.config(tmp_path, [{"kind": "wipe_partitions"}])
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
+        data = json.loads(runner.lsblk)
+        data["blockdevices"][0]["children"] = [
+            {
+                "name": "fakediskp1",
+                "kname": "fakediskp1",
+                "type": "part",
+                "size": cfg.size_bytes,
+                "mountpoints": ["/mnt/x"],
+                "fstype": "ext4",
+                "children": [],
+            }
+        ]
+        runner.lsblk = json.dumps(data)
+        summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
+        assert not summary.ok
+        assert any("mount" in e.lower() for e in summary.errors)
+        assert not [c for c in runner.calls if c[:2] == ["wipefs", "-a"]]
+
+    def test_wipe_partitions_warns_when_rereadpt_fails(self, tmp_path):
+        cfg, device, _control = self.config(tmp_path, [{"kind": "wipe_partitions"}])
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
+        real_run = runner.run
+
+        def run(argv, timeout=None):
+            if argv[:2] == ["blockdev", "--rereadpt"]:
+                runner.calls.append(list(argv))
+                return FakeToolRunner.err("busy")
+            return real_run(argv, timeout)
+
+        runner.run = run
+        summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
+        assert summary.ok, summary.errors
+        assert any("rereadpt" in w for w in summary.warnings)
+
+    def test_wipe_partitions_fails_when_wipefs_fails(self, tmp_path):
+        cfg, device, _control = self.config(tmp_path, [{"kind": "wipe_partitions"}])
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
+        real_run = runner.run
+
+        def run(argv, timeout=None):
+            if argv[:2] == ["wipefs", "-a"]:
+                runner.calls.append(list(argv))
+                return FakeToolRunner.err("permission denied")
+            return real_run(argv, timeout)
+
+        runner.run = run
+        summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
+        assert not summary.ok
+        assert any("wipefs" in e for e in summary.errors)
 
 
 # -- ata.py / hdparm --------------------------------------------------------------

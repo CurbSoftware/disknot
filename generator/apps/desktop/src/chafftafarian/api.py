@@ -13,7 +13,9 @@ surface both of those talk to.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import threading
 import traceback
 from collections.abc import Callable
@@ -43,13 +45,13 @@ from .wipe.ata import probe_ata
 from .wipe.nvme import parse_sanicap_from_id_ctrl, parse_sanitize_log, result_or_none
 from .wipe.smart import probe_smart
 from .wipe.tools import SubprocessToolRunner
-from .worker_spawn import WipeWorkerProc
+from .worker_spawn import WipeWorkerProc, relaunch_argv
 
 # The screenshot-harness views; the frontend routes #/<view> to these.
 VIEWS = ("drives", "sanitize", "chaff", "runs", "settings", "dispatch")
 
 # External tools the app shells out to (directly or via the root worker).
-TOOLS = ("nvme", "pkexec", "lsblk", "findmnt", "smartctl", "hdparm")
+TOOLS = ("nvme", "pkexec", "lsblk", "findmnt", "smartctl", "hdparm", "wipefs", "blockdev")
 
 
 def _dumps(obj: object) -> str:
@@ -150,6 +152,7 @@ class Api(QObject):
             "tools": self._tools(),
             "busy": self._busy(),
             "kind": self._kind(),
+            "root": os.geteuid() == 0,
             "app_settings": {
                 "allow_non_nvme": bool(self._app_settings.get("allow_non_nvme", False)),
                 "default_target": self._app_settings.get("default_target", ""),
@@ -245,10 +248,19 @@ class Api(QObject):
 
     # ------------------------------------------------------------- devices
 
+    def _device_scan(self) -> tuple[list[dict], str | None]:
+        """Inventory + safety marks + sanitize caps, plus the scan error."""
+        scan = inventory.scan_devices(self._runner)
+        devices = inventory.enrich_with_nvme(scan.devices, self._runner)
+        return self._device_payload(devices), scan.error
+
     def _device_list(self) -> list[dict]:
         """Inventory + safety marks + sanitize caps, as the DRIVES view
         renders them. Never raises: a failed probe degrades to unknown."""
-        devices = inventory.enrich_with_nvme(inventory.list_devices(self._runner), self._runner)
+        devices, _error = self._device_scan()
+        return devices
+
+    def _device_payload(self, devices: list) -> list[dict]:
         try:
             os_knames = safety.os_disk_knames(self._runner)
         except Exception:
@@ -286,6 +298,7 @@ class Api(QObject):
                     "mounted": dev.mounted,
                     "swap": dev.swap,
                     "mountpoints": dev.mountpoints(),
+                    "whole_disk_mountpoints": dev.whole_disk_mountpoints,
                     "partitions": [
                         {
                             "name": p.name,
@@ -302,10 +315,59 @@ class Api(QObject):
 
     @Slot(result=str)
     def deviceList(self) -> str:
-        return self._guard(self._device_list_json, fallback="[]")
+        return self._guard(
+            self._device_list_json,
+            fallback='{"devices": [], "error": "internal error"}',
+        )
 
     def _device_list_json(self) -> str:
-        return _dumps(self._device_list())
+        devices, error = self._device_scan()
+        return _dumps({"devices": devices, "error": error})
+
+    @Slot(result=str)
+    def relaunchAsRoot(self) -> str:
+        return self._guard(self._relaunch_as_root)
+
+    def _relaunch_as_root(self) -> str:
+        """Keep this window up until polkit finishes, then hand off.
+
+        Quitting while pkexec is still starting unmounts the AppImage and
+        the password dialog never appears. A failure stays on screen.
+        """
+        if os.geteuid() == 0:
+            return _dumps({"ok": True, "error": None, "already_root": True})
+        try:
+            proc = subprocess.Popen(
+                relaunch_argv(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return _dumps({"ok": False, "error": str(exc)})
+
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        while proc.poll() is None:
+            if app is not None:
+                app.processEvents()
+            try:
+                proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                continue
+        stderr = (proc.stderr.read() if proc.stderr is not None else "") or ""
+        stdout = (proc.stdout.read() if proc.stdout is not None else "") or ""
+        if proc.returncode != 0:
+            detail = (stderr or stdout).strip()
+            if not detail:
+                detail = f"pkexec exited {proc.returncode} with no message"
+            return _dumps({"ok": False, "error": detail})
+        if app is not None:
+            QTimer.singleShot(400, app.quit)
+        return _dumps({"ok": True, "error": None})
 
     @Slot(str, result=str)
     def deviceDetail(self, path: str) -> str:
@@ -377,6 +439,7 @@ class Api(QObject):
                 for p in dev.get("partitions", [])
             ],
             swap=dev["swap"],
+            whole_disk_mountpoints=dev.get("whole_disk_mountpoints") or [],
         )
         parsed_caps = parse_sanicap(
             (caps["block_erase"] << 0) | (caps["crypto_erase"] << 1) | (caps["overwrite"] << 2)
@@ -459,6 +522,7 @@ class Api(QObject):
                     for p in dev_dict.get("partitions", [])
                 ],
                 swap=dev_dict["swap"],
+                whole_disk_mountpoints=dev_dict.get("whole_disk_mountpoints") or [],
             )
             parsed_caps = parse_sanicap(
                 (caps["block_erase"] << 0) | (caps["crypto_erase"] << 1) | (caps["overwrite"] << 2)
@@ -535,6 +599,7 @@ class Api(QObject):
                     for p in dev_dict.get("partitions", [])
                 ],
                 swap=dev_dict["swap"],
+                whole_disk_mountpoints=dev_dict.get("whole_disk_mountpoints") or [],
             )
             parsed_caps = parse_sanicap(
                 (caps["block_erase"] << 0) | (caps["crypto_erase"] << 1) | (caps["overwrite"] << 2)

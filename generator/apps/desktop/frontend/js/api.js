@@ -21,7 +21,8 @@ export const isMock = MOCK;
 
 // The frozen bridge contract: every slot the core exposes.
 const SLOTS = [
-  'getBootstrap', 'deviceList', 'deviceDetail', 'wipePlan', 'wipeStart',
+  'getBootstrap', 'deviceList', 'deviceDetail', 'relaunchAsRoot', 'wipePlan',
+  'wipeStart',
   'wipeAbort', 'toolsCatalog', 'pipelinePresets', 'pipelinePlan',
   'chaffPreflight', 'chaffStart', 'chaffCancel', 'chaffPause',
   'chaffResume', 'runsList', 'runInspect', 'verifyStart', 'runCleanup',

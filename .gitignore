@@ -1,0 +1,6 @@
+# varlock: values are never committed
+.env
+.env.local
+
+# local packaged builds for using the apps
+build-release/

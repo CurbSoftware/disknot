@@ -42,6 +42,8 @@ const TOOLS = {
   findmnt: '/usr/bin/findmnt',
   smartctl: '/usr/sbin/smartctl',
   hdparm: '/usr/sbin/hdparm',
+  wipefs: '/usr/sbin/wipefs',
+  blockdev: '/usr/sbin/blockdev',
 };
 
 const BOOTSTRAP = {
@@ -49,6 +51,7 @@ const BOOTSTRAP = {
   tools: { ...TOOLS },
   busy: false,
   kind: null,
+  root: false,
   app_settings: { allow_non_nvme: false, default_target: '/srv/chaff' },
   disk: { target: { free_gb: 33.1, used_gb: 48.9, total_gb: 82, tree_bytes: 402653184 } },
 };
@@ -212,10 +215,17 @@ export async function getBootstrap() {
   return clone(BOOTSTRAP);
 }
 
+export async function relaunchAsRoot() {
+  return {
+    ok: false,
+    error: 'Restart with privileges is not available in browser preview.',
+  };
+}
+
 // -- devices -----------------------------------------------------------------
 
 export async function deviceList() {
-  return clone(devices);
+  return { devices: clone(devices), error: devices.length ? null : 'Disk scan returned nothing.' };
 }
 
 export async function deviceDetail(pathOrKname) {
