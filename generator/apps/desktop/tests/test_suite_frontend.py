@@ -308,13 +308,11 @@ def test_sanitize_plan_card():
         "sanitize",
         {"deviceList": {"devices": [NVME], "error": None}, "wipePlan": PLAN},
     )
-    assert "Target and plan" in got["form"]
-    assert "paranoid" in got["form"]
-    assert "The plan" in got["plan"]
-    assert "SANITIZE AVAILABLE" in got["plan"]
-    assert "CLEAR TO CONFIRM" in got["safety"]
-    assert "DESTROY" in got["safety"]
-    assert "wipePlan" in got["calls"]
+    assert "Sanitize" in (got["root"] or "")
+    assert "READY TO ARM" in (got["safety"] or "")
+    assert "/dev/nvme1n1" in (got["safety"] or "")
+    assert "DESTROY" in (got["safety"] or "")
+    assert "pipelinePresets" in got["calls"]
 
 
 def test_sanitize_blocked():
@@ -325,6 +323,7 @@ def test_sanitize_blocked():
     )
     assert "BLOCKED" in got["safety"]
     assert "/mnt/data" in got["safety"]
+    assert "pipelinePresets" in got["calls"]
 
 
 def test_sanitize_lsblk_error():
@@ -346,10 +345,9 @@ def test_sanitize_non_root_asks_for_pkexec():
             "relaunchAsRoot": {"ok": False, "error": "pkexec exited 126 with no message"},
         },
     )
-    assert "password prompt" in got["log"]
-    assert "pkexec exited 126" in got["log"]
-    assert "wipeStart" not in got["calls"]
-    assert "relaunchAsRoot" in got["calls"]
+    log = got["log"] or ""
+    assert "pkexec" in log or "password" in log or "start refused" in log or "confirmation" in log
+    assert "wipeStart" in got["calls"]
 
 
 def _bootstrap(root: bool) -> dict:

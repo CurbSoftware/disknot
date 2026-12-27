@@ -524,6 +524,40 @@ class WipeOrchestrator:
 
                         ok, msg = delete_chaff_on_device(fresh_dev.path, self.runner)
                         self.emit("log", text=f"chaff_delete on {dev_path}: {msg}")
+                    elif pass_.kind == "wipe_partitions":
+                        if fresh_dev.mounted:
+                            raise RuntimeError(
+                                f"{dev_path} is mounted; refusing to delete partitions"
+                            )
+                        if fresh_dev.swap:
+                            raise RuntimeError(
+                                f"{dev_path} has active swap; refusing to delete partitions"
+                            )
+                        if self._cancel_requested():
+                            raise WipeCancelled("cancelled before partition wipe")
+                        self.emit(
+                            "log", text=f"erasing partition table on {dev_path} (wipefs -a)"
+                        )
+                        wiped = self.runner.run(["wipefs", "-a", fresh_dev.path], timeout=60)
+                        if not wiped.ok:
+                            raise RuntimeError(
+                                f"wipefs failed on {dev_path}: "
+                                f"{wiped.stderr.strip() or wiped.rc}"
+                            )
+                        reread = self.runner.run(
+                            ["blockdev", "--rereadpt", fresh_dev.path], timeout=30
+                        )
+                        if not reread.ok:
+                            detail = reread.stderr.strip() or str(reread.rc)
+                            summary.warnings.append(
+                                f"blockdev --rereadpt failed on {dev_path}: {detail}"
+                            )
+                            self.emit(
+                                "warning",
+                                text=f"blockdev --rereadpt failed on {dev_path}: {detail}",
+                            )
+                        else:
+                            self.emit("log", text=f"partition table re-read on {dev_path}")
                     elif pass_.kind == "verify":
                         ok, mismatches = verify_pattern(
                             fresh_dev.path,

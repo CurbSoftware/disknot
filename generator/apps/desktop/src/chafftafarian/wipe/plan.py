@@ -339,6 +339,15 @@ AVAILABLE_TOOLS = [
         "applicable_to": ["ssd", "hdd"],
     },
     {
+        "id": "wipe_partitions",
+        "name": "Delete Partitions (wipefs)",
+        "desc": (
+            "Erase the partition table and filesystem signatures with wipefs, "
+            "then ask the kernel to re-read the partition table."
+        ),
+        "applicable_to": ["all"],
+    },
+    {
         "id": "zeros",
         "name": "Write Zeros (0x00)",
         "desc": "Overwrite the whole disk with 0x00 bytes.",
@@ -651,6 +660,16 @@ def validate_custom_step(
             action = action or resolve_ata_action(ata_caps, "sata-block-erase")
             detail = detail or _sanitize_detail(action or "sata-block-erase")
 
+    elif kind == "wipe_partitions":
+        if dev.mounted:
+            supported = False
+            reason = "Drive is mounted. Unmount it before deleting partitions."
+        elif dev.swap:
+            supported = False
+            reason = "Drive has active swap. swapoff it before deleting partitions."
+        else:
+            detail = detail or "Erase the partition table and re-read it before sanitizing."
+
     elif kind == "shred":
         detail = detail or "Overwrite whole drive with random data."
     elif kind == "zeros":
@@ -671,7 +690,13 @@ def validate_custom_step(
         n=n,
         kind=kind,
         detail=detail,
-        est_s=write_est if kind in ("shred", "zeros", "ones", "overwrite_x") else None,
+        est_s=(
+            write_est
+            if kind in ("shred", "zeros", "ones", "overwrite_x")
+            else 1
+            if kind == "wipe_partitions"
+            else None
+        ),
         action=action,
         options=options,
         supported=supported,

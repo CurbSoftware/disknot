@@ -45,7 +45,7 @@ time across the whole app.
  "tools": {"nvme": "/usr/sbin/nvme", "pkexec": "/usr/bin/pkexec",
            "lsblk": "/usr/bin/lsblk", "findmnt": "/usr/bin/findmnt",
            "smartctl": "/usr/sbin/smartctl", "hdparm": "/usr/sbin/hdparm"},
- "busy": false, "kind": null,
+ "busy": false, "kind": null, "root": false,
  "app_settings": {"allow_non_nvme": false, "default_target": ""}}
 ```
 

@@ -13,6 +13,7 @@ import * as edu from '../content.js';
 export async function render(root) {
   const subs = [];
   let devices = [];
+  let scanError = null;
   let inspecting = null;
   const selected = new Set(state.pendingDevices || (state.pendingDevice ? [state.pendingDevice] : []));
 
@@ -61,14 +62,14 @@ export async function render(root) {
   }
 
   function diskTypeChip(dev) {
-    if (dev.os_disk) return raw(chip('err', 'OS DISK · LOCKED'));
+    if (dev.os_disk) return chip('err', 'OS DISK · LOCKED');
     const t = dev.disk_type || (dev.is_nvme ? (dev.has_reset ? 'nvme_with_reset' : 'nvme_no_reset') : (dev.rotational ? 'hdd' : 'ssd'));
-    if (t === 'nvme_with_reset') return raw(chip('ok', 'NVME (WITH RESET)'));
-    if (t === 'nvme_no_reset') return raw(chip('warn', 'NVME (NO RESET)'));
-    if (t === 'ssd') return raw(chip('ok', 'SSD (SOLID STATE)'));
-    if (t === 'hdd') return raw(chip('idle', 'HDD (ROTATIONAL)'));
-    if (t === 'usb') return raw(chip('idle', 'USB DRIVE'));
-    return raw(chip('idle', 'DISK'));
+    if (t === 'nvme_with_reset') return chip('ok', 'NVME (WITH RESET)');
+    if (t === 'nvme_no_reset') return chip('warn', 'NVME (NO RESET)');
+    if (t === 'ssd') return chip('ok', 'SSD (SOLID STATE)');
+    if (t === 'hdd') return chip('idle', 'HDD (ROTATIONAL)');
+    if (t === 'usb') return chip('idle', 'USB DRIVE');
+    return chip('idle', 'DISK');
   }
 
   function sanitizeChip(dev) {
@@ -92,10 +93,11 @@ export async function render(root) {
 
   function renderList() {
     if (!devices.length) {
+      const reason = scanError || 'Disk scan returned nothing.';
       $('#dr-list').innerHTML = emptyState({
         code: '01',
-        headline: 'No disks visible',
-        guidance: 'ATTACH A DRIVE AND RESCAN, OR CHECK PERMISSIONS',
+        headline: 'Could not list disks',
+        guidance: reason,
       });
       return;
     }
@@ -116,7 +118,7 @@ export async function render(root) {
            </label>`;
 
       const singleGo = isOs ? '' : `
-        ${btn({ label: 'Configure Sanitize', kind: 'danger', id: `dr-go-${dev.kname}`,
+        ${btn({ label: 'Sanitize this drive', kind: 'danger', id: `dr-go-${dev.kname}`,
                 tip: 'Open Sanitize pipeline with this drive' })}`;
 
       return card({
@@ -233,8 +235,17 @@ export async function render(root) {
 
   async function refresh() {
     $('#dr-refresh').setAttribute('aria-disabled', 'true');
-    devices = await api.deviceList();
-    devices = Array.isArray(devices) ? devices : [];
+    const listed = await api.deviceList();
+    if (Array.isArray(listed)) {
+      devices = listed;
+      scanError = listed.length ? null : 'Disk scan returned nothing.';
+    } else if (listed && Array.isArray(listed.devices)) {
+      devices = listed.devices;
+      scanError = listed.error || (devices.length ? null : 'Disk scan returned nothing.');
+    } else {
+      devices = [];
+      scanError = 'Disk scan returned nothing.';
+    }
     // Ensure OS disk cannot be in selected
     devices.forEach((d) => {
       if (d.os_disk) selected.delete(d.path);
