@@ -64,15 +64,15 @@ symlink redirection (`safe_join`, major-plan §9.3).
 
 | Parameter | Values / format | Default | Notes |
 |---|---|---|---|
-| target | directory path |: | holds the run directories |
+| target | Existing directory | Last saved folder or blank | Holds each run directory |
 | mode | `exact` / `percent_free` / `fill_until_reserve` | exact | §8; exactly one amount semantics |
-| amount | size string (`10 GiB`, `1.5 GB`, fractions) | 10 GiB | exact mode; §8.1 |
-| percent | 0.0–100.0 | 50 | percent_free mode; §8.2 |
+| amount | Size with units, e.g. `16 MiB` or `1.5 GB` | 16 MiB | Exact mode |
+| percent | Greater than zero through 100 | 1 | Share of free space above the reserve |
 | reserve | size string | 2 GB | bytes always left free; re-checked between files; §9.7 |
 | profile | realistic-desktop, office-workstation, personal-computer, developer-workstation, balanced, storage-test, mixed | realistic-desktop | §69; format/content weights, size ranges, layout |
-| types override | comma list of formats |: | overrides profile format mix; §21 lists the 16 formats |
+| types override | Comma list of formats | Blank | Overrides the profile format mix |
 | layout | flat / simple / realistic | realistic | §30 |
-| seed | integer, 0 = fresh random | 0 | same seed = byte-identical corpus anywhere; §11 |
+| seed | Non-negative integer | 0 | Desktop zero is fixed. Use the same seed, version, pack and settings to compare runs. |
 | completion | keep / delete / trash | keep | §38–41; destructive only on `completed` |
 | date range | ISO dates | 2023-01-01..2026-08-01 | content timeline coherence; §64 |
 
@@ -98,9 +98,19 @@ filesystem between files ("the monitor's truth wins", §58).
 
 ### 1.4 What Chafftafarian adds
 
-- The CHAFF view: form → preflight card (writability probe, free space,
-  estimate, warnings) → live run (files, bytes, throughput, free space,
-  pause/resume/cancel) → summary (run root, manifest path, warnings).
+- Opening CHAFF leaves the saved folder untouched. Choosing Preflight
+  tests the folder with a tiny temporary file and shows available space,
+  size, file count and warnings. Generate accepts one start for those exact
+  settings. Any change, refusal or new visit requires a fresh check.
+- Desktop generation binds that check to the selected directory’s resolved
+  path, filesystem device and inode. Dynamic modes may shrink with free
+  space. They cannot grow beyond the approved payload size. The preview
+  excludes the run marker, manifest, journal and temporary rendering space.
+  Keep the folder and mount stable until generation finishes. Path checks
+  cannot guarantee detection of a change between a check and a write.
+- Monitor throughput and available space while a run is active. Use Pause,
+  Resume or Cancel as needed. The final summary includes the run root,
+  manifest path and any warnings.
 - The RUNS view: run history from the target directory, inspect (manifest
   summary, largest files), verify (full/sampled) with report rendering,
   cleanup with a typed `DELETE` confirmation.
@@ -126,55 +136,18 @@ denial is reported as a sentence, not an exception.
 
 ### Sanitize decode tables
 
-**SANICAP** (sanitize capabilities bitfield, NVMe 2.0 bit order):
+The desktop decoder follows the [libnvme capability and status definitions](https://raw.githubusercontent.com/linux-nvme/libnvme/master/src/nvme/types.h). SANICAP bit 0 indicates crypto erase support, bit 1 indicates block erase support and bit 2 indicates overwrite support. The [nvme-cli manual](https://dyn.manpages.debian.org/unstable/nvme-cli/nvme-sanitize.1.en.html) reserves action zero. The desktop app never sends it.
 
-| bit | meaning |
+| SSTAT low bits | Meaning |
 |---|---|
-| 0 | block erase supported |
-| 1 | crypto erase supported |
-| 2 | overwrite supported |
+| 0 | No previous operation recorded |
+| 1 | Reported success |
+| 2 | In progress |
+| 3 | Failure |
+| 4 | Success with deallocation after a no-deallocate request |
+| Other, malformed or unavailable | Unknown. Stop the sequence. |
 
-Caveat: NVMe 1.4 documents the crypto/overwrite bits in the opposite
-order. Chafftafarian reads them per 2.0 (matching current nvme-cli
-output); the hardware checklist includes verifying sanicap bits against the
-vendor datasheet when crypto-erase matters.
-
-**SANACT** (sanitize command action):
-
-| value | action |
-|---|---|
-| 0 | abort a running sanitize (bash original / older nvme-cli; current nvme-cli lists 0 as reserved) |
-| 1 | exit failure mode (current nvme-cli; unused by this app) |
-| 2 | block erase: the default |
-| 3 | overwrite |
-| 4 | crypto erase |
-
-Sources: NVM Express, xnvme (`0x4` crypto), current nvme-cli, and
-`super_drive_wipe` (`nvme sanitize -a 4` then `-a 2`). This app still
-issues `--sanact=0` on cancel and before starting if SSTAT is already
-in-progress, matching the bash original. Do not switch abort to SANACT=1
-without a hardware check.
-
-**SSTAT** (sanitize status log, bits [2:0] = state of the most recent
-sanitize):
-
-| bits | state |
-|---|---|
-| 0b000 | never sanitized |
-| 0b001 | completed successfully |
-| 0b010 | completed unsuccessfully |
-| 0b011 | in progress |
-
-Bit 8 set means the sanitize actually modified the media (global data
-erasure happened). `SSTAT = 0x101`: the value a healthy block erase
-leaves behind: decodes to success + media modified. **SPROG** is a
-progress fraction with denominator 65536 (`percent = sprog * 100 / 65535`).
-
-Completion rule (matching the battle-tested bash original):
-sanitize is done when the state word leaves `in-progress`, or sprog parks
-at 65535. Sources: nvme-sanitize-log(1) / nvme-sanitize(1) man pages, the
-NVM Express nvme-cli documentation page, and community reports; see
-References.
+SPROG uses a denominator of 65,536. Its maximum value alone does not indicate success. The global data erased flag is bit 8. Neither flag nor percentage certifies erasure. The UI requires the worker’s final record, expected pass sequence and successful exit before reporting completion.
 
 ---
 
@@ -182,7 +155,7 @@ References.
 
 ### 3.1 The plans
 
-**Paranoid 6-pass** (default; reproduces secure_wipe.sh v2.1.0):
+**Legacy six-pass example**. The desktop review instead shows the selected preset and the exact steps for each eligible drive.
 
 | # | pass | note |
 |---|---|---|
@@ -201,48 +174,18 @@ Optional trailing **verify** pass on any plan. Sanitize method is block
 erase (SANACT=2) by default, or crypto erase (SANACT=4) / controller
 overwrite (SANACT=3) when the controller reports the bit and the user
 selects it. If the requested method is missing, the plan falls back to
-another supported method and notes that. If SSTAT is already
-in-progress, the plan notes that starting will abort it first
-(`--sanact=0`), then run.
+another supported method and notes that. A controller that reports an operation in progress, a failure or an unknown state blocks the plan.
 
-**SATA/USB** (settings: allow non-NVMe devices): firmware erase via
-`hdparm` when identify reports it. Methods: sanitize block erase,
-sanitize crypto scramble, opt-in security-erase (temporary password
-`p`; interruption can leave the drive locked). Frozen drives: firmware
-erase is refused with a sentence; overwrite passes still run. This app
-does not suspend or hotplug to thaw a drive. ATA sanitize cannot be
-aborted from the host: cancel waits for the controller, then skips
-remaining passes. USB sticks with no ATA caps get overwrite passes
-only. OS-disk and swap remain hard refusals.
+**Current desktop restrictions**
 
-Rationale for the bracketing: the controller erase reaches cells
-the host cannot address; the overwrite passes cover drives or moments
-where sanitize is unavailable and make the end state inspectable.
+The desktop still identifies ATA capabilities. Firmware erase is unavailable until the controller checks and failure recovery have been independently proven. Device-based synthetic creation and deletion are also unavailable. The separate folder generator remains available. The selection starts without a drive. After selection the short plan uses controller status for eligible hardware or a sampled check following a zero pass. Hardware status cannot establish a particular host-readable block pattern.
 
 ### 3.2 Execution model
 
-- Writes are done by a Python pattern writer (`wipe/writer.py`), not `dd`:
-  1 MiB blocks, `O_DIRECT` with a page-aligned mmap'd buffer first and a
-  buffered+fdatasync fallback when the kernel refuses direct I/O, final
-  fsync, ENOSPC on the last partial block reported as normal (the bash
-  original's TROUBLESHOOTING documented the same). This buys exact
-  progress, a cancellation checkpoint per block, and testability.
-- Sanitize monitoring polls `nvme sanitize-log` only: other admin
-  commands fail while a sanitize is in flight. Poll every 5 s; a sanitize
-  exceeding 24 h is reported as power-cycle territory. If SSTAT is already
-  in-progress when a sanitize pass starts, the worker issues `--sanact=0`,
-  drains, then starts the planned action.
-- Verification samples the first, middle, and last 4 KiB blocks plus a
-  seeded deterministic random sample (default 64 blocks) and requires all
-  to match the expected pattern. Sampling is sampling: it proves the
-  sampled blocks, not the whole device.
-- Cancellation: the GUI touches a `cancel` file in a 0700 control
-  directory it created; the root worker checks it between write blocks,
-  between passes, and on every sanitize poll. Cancel during NVMe sanitize
-  issues `--sanact=0` and drains the status log (bounded to 5 minutes;
-  an aborted sanitize can leave firmware opinionated). Cancel during ATA
-  sanitize waits for hdparm `--sanitize-status` to leave SD2, then skips
-  remaining passes.
+- The writer treats a short write or out-of-space error as a failure. Direct I/O falls back only before the first byte. A partial write never triggers an automatic restart.
+- The worker monitors existing hardware activity without trying to interrupt the controller. Unknown or timed-out results end the sequence with a warning that hardware may still be active.
+- Verification reads a sample of blocks. Passing that check provides evidence only about those blocks.
+- Cancellation requests stop subsequent steps. A controller operation can continue independently. Keep the window open until the worker reports its final status. A worker exit without that report leaves the outcome unverified.
 
 ### 3.3 Privilege model
 
@@ -272,7 +215,8 @@ Hard refusals (no override anywhere):
 - The device hosts the running OS (findmnt sources of `/ /usr /boot
   /boot/efi /etc /var` → parent disk; plus active swap from
   /proc/swaps).
-- Active swap on the device.
+- Active swap on the device, including a swap file on its filesystem.
+- Missing hardware identity, unresolved disk ancestry or unverified NVMe scope. Multiple namespaces, shared controllers and ambiguous device paths remain blocked.
 - Not a whole disk.
 - Anything mounted at the between-passes re-check (the unmount already
   happened; a mount that appears mid-wipe stops the wipe).
@@ -285,10 +229,7 @@ Soft refusals (explicitly waived by user choices that ride the config):
 - Non-NVMe device: gated behind a settings switch, off by default; it
   exists so the wipe path can be tested on loop devices.
 
-Confirmation UX: to arm the wipe the user must type **DESTROY** and the
-device's kernel name (`/dev/nvme1n1`), both matching, after seeing the
-pass table, the mount list, and the capability verdict. One operation at
-a time across the whole app (chaff or wipe, never both).
+The desktop starts without a selected target. Review the model, path, serial, size and planned steps for each selected drive. Typing **DESTROY** enables confirmation only when every check passes. The bridge compares the entire ordered selection and its recorded identities again. A new scan or failed request clears approval. Wipe and generation jobs cannot overlap.
 
 ### 3.5 Fixes inherited from the redesign of secure_wipe.sh
 
@@ -356,8 +297,7 @@ code run under the chaff safety contract's assumptions.
   refusal, settings) + device-layer tests (`tests/test_wipe.py`:
   parsers against fixture outputs, inventory, safety refusals, plan
   shapes, pattern writer + sampled verify on temp files, orchestrator
-  fake end-to-end incl. cancel-mid-write, cancel-mid-sanitize with
-  sanact=0, sanitize-failure propagation, worker config validation, and
+  fake end-to-end incl. cancel-mid-write, deferred cancellation during hardware operations, sanitize-failure propagation, worker config validation, and
   the headless `--wipe-worker` dispatch).
 - **CI never touches real hardware**: everything device-adjacent is
   scripted through FakeToolRunner or pointed at temp files via the
@@ -371,8 +311,7 @@ code run under the chaff safety contract's assumptions.
 2. Dry-run plan on the scratch drive.
 3. Cancel during pass 2: verify the write stops and the summary says
    cancelled.
-4. Cancel during sanitize: verify `nvme sanitize-log` shows the abort
-   path (sanact=0) and the drain.
+4. Verify deferred cancellation with a simulated controller. The monitor must stay attached and skip later steps.
 5. Full paranoid wipe with verification.
 6. Sampled verify result vs a manual spot check
    (`dd if=<dev> bs=512 count=20 | hexdump -C`).

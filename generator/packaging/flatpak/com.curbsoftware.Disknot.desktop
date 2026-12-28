@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Disknot
+Comment=Chaff generator and NVMe drive wipe tool
+Exec=disknot
+Icon=com.curbsoftware.Disknot
+Categories=System;Filesystem;Utility;
+StartupWMClass=chafftafarian
+Terminal=false

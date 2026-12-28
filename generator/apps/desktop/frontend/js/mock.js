@@ -47,11 +47,13 @@ const TOOLS = {
 };
 
 const BOOTSTRAP = {
-  core: { version: '0.1.0', ready: true },
+  core: { version: '0.2.0', ready: true },
   tools: { ...TOOLS },
   busy: false,
   kind: null,
   root: false,
+  in_flatpak: false,
+  privileged_probe: false,
   app_settings: { allow_non_nvme: false, default_target: '/srv/chaff' },
   disk: { target: { free_gb: 33.1, used_gb: 48.9, total_gb: 82, tree_bytes: 402653184 } },
 };
@@ -198,7 +200,7 @@ let timers = [];
 function setState(patch) {
   Object.assign(state, patch);
   emit('stateChanged', { busy: state.busy, kind: state.kind, started: state.started,
-                         core_version: '0.1.0', tools: { ...TOOLS } });
+                         core_version: '0.2.0', tools: { ...TOOLS } });
 }
 
 const line = (channel, text) => emit('lineReady', { channel, text });
@@ -222,10 +224,17 @@ export async function relaunchAsRoot() {
   };
 }
 
+export async function probePrivileged() {
+  return {
+    ok: false,
+    error: 'Privileged hardware scan is not available in browser preview.',
+  };
+}
+
 // -- devices -----------------------------------------------------------------
 
 export async function deviceList() {
-  return { devices: clone(devices), error: devices.length ? null : 'Disk scan returned nothing.' };
+  return {devices: clone(devices), error:null};
 }
 
 export async function deviceDetail(pathOrKname) {
@@ -296,7 +305,7 @@ export async function toolsCatalog() {
       { id: 'zeros', name: 'Write Zeros (0x00)', desc: 'Overwrite the whole disk with 0x00 bytes.', applicable_to: ['all'] },
       { id: 'ones', name: 'Write Ones (0xFF)', desc: 'Overwrite the whole disk with 0xFF bytes.', applicable_to: ['all'] },
       { id: 'overwrite_x', name: 'Overwrite X Times', desc: 'Loop multiple overwrite passes with configurable patterns.', applicable_to: ['all'] },
-      { id: 'chaff_create', name: 'Create Chaff', desc: 'Format temporary filesystem and fill with realistic synthetic files to obscure forensic residue.', applicable_to: ['all'] },
+      { id: 'chaff_create', name: 'Create Chaff', desc: 'Format a temporary filesystem and fill it with synthetic files. This step alone cannot establish erasure.', applicable_to: ['all'] },
       { id: 'chaff_delete', name: 'Delete Chaff', desc: 'Cleanly delete the generated chaff files and remove temporary filesystem.', applicable_to: ['all'] },
       { id: 'verify', name: 'Verify (Read-Back Sample)', desc: 'Sample blocks across the drive to confirm expected zero pattern.', applicable_to: ['all'] },
     ],
@@ -338,7 +347,7 @@ export async function pipelinePresets(preset, devicePathsJson) {
         addStep('zeros', 'Overwrite whole disk with zeros.', writeEst);
         addStep('chaff_create', 'Format temporary filesystem and populate synthetic decoy files.', 60);
         addStep('chaff_delete', 'Cleanly delete chaff files and unmount temporary filesystem.', 15);
-        addStep('zeros', 'Final overwrite with zeros to leave drive completely clean.', writeEst);
+        addStep('zeros', 'Final overwrite with zeros.', writeEst);
         addStep('verify', 'Read a sample of blocks and check they match zeros.', Math.round(writeEst / 8));
       } else if (diskType === 'nvme_no_reset') {
         notes.push('NVMe Reset not supported on this controller (sanicap=0); using multi-pass overwrite.');
@@ -388,8 +397,8 @@ export async function pipelinePresets(preset, devicePathsJson) {
         addStep('nvme_reset', 'This pass will run NVMe Sanitize.', null, 'block-erase');
       } else {
         addStep('zeros', 'Overwrite with zeros.', writeEst);
+        addStep('verify', 'Sampled verification of zeros.', Math.round(writeEst / 8));
       }
-      addStep('verify', 'Sampled verification.', Math.round(writeEst / 8));
     } else if (preset === 'chaff_conceal') {
       addStep('zeros', 'Overwrite with zeros.', writeEst);
       addStep('chaff_create', 'Format temporary filesystem and populate synthetic decoy files.', 60);
@@ -415,6 +424,7 @@ export async function pipelinePresets(preset, devicePathsJson) {
 
     targets.push({
       device: dev.path,
+      serial: dev.serial,
       model: dev.model,
       size_bytes: dev.size_bytes,
       disk_type: diskType,
@@ -481,6 +491,7 @@ export async function pipelinePlan(config) {
 
     targetsOut.push({
       device: dev.path,
+      serial: dev.serial,
       model: dev.model,
       size_bytes: dev.size_bytes,
       disk_type: dev.disk_type,
@@ -512,7 +523,7 @@ export function wipePlan(config) {
   };
   const extra = SMART[dev.path] || {};
   if (extra.last_sanitize?.state === 'in-progress') {
-    notes.push('A sanitize is already in progress. Starting this wipe will abort it first (sanact=0), then run this plan.');
+    notes.push('A sanitize is already in progress. Wait for the controller to finish.');
   }
   if (!dev.is_nvme && extra.ata?.frozen) {
     notes.push('This drive is frozen. Firmware erase is refused. Power-cycle the drive. This app will not suspend the machine to thaw it. Overwrite passes still run.');
@@ -709,31 +720,49 @@ export async function wipeAbort() {
 
 // -- chaff ---------------------------------------------------------------------
 
+function mockSize(input) {
+  const units = { B: 1, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12,
+                  KIB: 1024, MIB: 1024 ** 2, GIB: 1024 ** 3, TIB: 1024 ** 4 };
+  const match = String(input).trim().match(/^(\d+(?:\.\d+)?)\s*([a-z]+)?$/i);
+  return match ? Math.floor(Number(match[1]) * units[(match[2] || 'B').toUpperCase()]) : NaN;
+}
+
 export function chaffPreflight(config) {
   const cfg = typeof config === 'string' ? JSON.parse(config || '{}') : (config || {});
-  const target = cfg.target || '/srv/chaff';
-  const amount = cfg.amount || '10 GiB';
-  return { ok: true, target, amount,
-           writable: true, free_bytes: 35560353792,
-           reserve_bytes: 2147483648,
-           estimated_files: 2100, large_warning: false,
-           pack: { id: 'default', version: '1.0.0' } };
+  const target = cfg.target || {};
+  const free = 35560353792;
+  const reserve = mockSize(target.reserve);
+  const available = free - reserve;
+  const requested = target.mode === 'fill_until_reserve' ? available :
+    target.mode === 'percent_free' ? Math.floor(available * Number(target.percent) / 100) :
+    mockSize(target.amount);
+  if (!target.path || !Number.isFinite(available) || !(requested > 0 && requested <= available)) {
+    return { ok: false, error: 'Check the target directory, amount and reserve.' };
+  }
+  return {
+    ok: true, target_path: target.path, requested_bytes: requested,
+    free_bytes: free, projected_remaining_bytes: available - requested,
+    estimated_file_count: Math.ceil(requested / 131072),
+    formats: Object.keys(cfg.file_types || { txt: true, csv: true }), warnings: [],
+  };
 }
 
 export async function chaffStart(config) {
   const cfg = typeof config === 'string' ? JSON.parse(config || '{}') : (config || {});
   if (state.busy) return { ok: false, error: 'busy' };
+  const preview = chaffPreflight(cfg);
+  if (!preview.ok) return preview;
   setState({ busy: true, kind: 'chaff', started: new Date().toISOString() });
 
   let cancelled = false;
   mock.abortChaff = () => { cancelled = true; };
 
-  const totalBytes = 10 * 1024 ** 3;
+  const totalBytes = preview.requested_bytes;
   let done = 0, files = 0;
   line('chaff.log', `${now()} [START] run seed=${cfg.seed || 0} profile=${cfg.profile || 'realistic-desktop'}`);
   while (done < totalBytes && !cancelled) {
     await sleep(120);
-    const chunk = totalBytes / 60;
+    const chunk = Math.ceil(totalBytes / 60);
     done = Math.min(totalBytes, done + chunk);
     files += 3;
     line('chaff', JSON.stringify({
@@ -744,10 +773,10 @@ export async function chaffStart(config) {
   }
   setState({ busy: false, kind: null, started: null });
   const summary = { ok: !cancelled, cancelled, status: cancelled ? 'cancelled' : 'completed',
-                    run_root: '/srv/chaff/Chaff_Run_20260908_101010_beef',
-                    files, bytes_written: done, seed: cfg.seed || 1317,
-                    manifest: '/srv/chaff/Chaff_Run_20260908_101010_beef/.chaff-manifest.json' };
-  line('chaff.log', `${now()} [DONE] ${files} files, ${(done / 1024 ** 3).toFixed(1)} GiB`);
+                    run_root: `${preview.target_path}/Chaff_Run_20260908_101010_beef`,
+                    files_created: files, bytes_written: done, seed: cfg.seed ?? 0,
+                    manifest_path: `${preview.target_path}/Chaff_Run_20260908_101010_beef/.chaff-manifest.json` };
+  line('chaff.log', `${now()} [DONE] ${files} files, ${(done / 1024 ** 2).toFixed(1)} MiB`);
   report('chaff.summary', summary);
   return { ok: true, error: null };
 }

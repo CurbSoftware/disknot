@@ -3,10 +3,11 @@
 // predefined sequence presets (e.g. laptop selling), arming & execution.
 // Payload shapes: BRIDGE.md (pipelinePresets, pipelinePlan, wipeStart, wipeAbort).
 
+import { planBlockers, protectedReason, readDevices, sameDrive } from '../drive-state.js';
 import { api } from '../api.js';
 import { state, bus } from '../shell.js';
 import {
-  chip, card, btn, pageHeader, sectionHead, emptyState, table, raw, esc,
+  chip, card, btn, pageHeader, sectionHead, emptyState, raw, esc,
 } from '../components/ui.js';
 import { logStream } from '../components/progress.js';
 import * as edu from '../content.js';
@@ -30,7 +31,11 @@ const STEP_KIND_CHIP = {
 export async function render(root) {
   const subs = [];
   let devices = [];
-  let toolsCatalog = { tools: [], presets: [] };
+  let generation = 0;
+  let active = false;
+  let reviewing = false;
+  const previousSelection = state.pendingDriveIdentities || [];
+  state.pendingDriveIdentities = null;
 
   // Determine selected drives
   let selectedPaths = state.pendingDevices && state.pendingDevices.length
@@ -40,9 +45,9 @@ export async function render(root) {
   state.pendingDevices = null;
   state.pendingDevice = null;
 
-  let currentPreset = 'laptop_sale';
+  let currentPreset = 'quick_wipe';
   let pipelinePlan = null;
-  let unmountOpt = true;
+  let unmountOpt = false;
   let wipePartsOpt = false;
 
   const partitionEligible = (d) => d && !d.os_disk && !d.mounted && !d.swap;
@@ -77,17 +82,21 @@ export async function render(root) {
 
   root.innerHTML = `
     ${pageHeader({ exit: '02', title: 'Sanitize', lede: edu.copy.sanitizeLede,
-                   coords: 'MULTI-DRIVE · COMPOSABLE TOOLS · IRREVERSIBLE' })}
+                   coords: 'PERMANENT DATA LOSS' })}
+    <fieldset id="sn-review" class="sn-review"><legend class="sr-only">Drive selection and review</legend>
     <div class="card-grid" style="grid-template-columns:1fr">
       <div id="sn-drives-picker"></div>
     </div>
     <div style="margin-top:1rem" id="sn-preset-bar"></div>
     <div id="sn-pipeline-cards" style="margin-top:1rem;display:flex;flex-direction:column;gap:1.2rem"></div>
     <div id="sn-safety" style="margin-top:1.5rem"></div>
-    <section class="section" id="sn-run-section" hidden style="margin-top:1.5rem">
-      ${sectionHead({ num: 'W', title: 'Sanitization in progress', meta: '' })}
+    </fieldset>
+    <section class="section" id="sn-run-section" tabindex="-1" hidden style="margin-top:1.5rem">
+      ${sectionHead({ num: 'W', title: 'Worker status', meta: '' })}
       <div id="sn-target-badge" style="margin-bottom:0.8rem"></div>
       <div id="sn-progress"></div>
+      ${btn({ label: 'Request cancellation', kind: 'danger', id: 'sn-cancel-pipe', disabled: true })}
+      <p class="fact" role="status" id="sn-cancel-state"></p>
       <div id="sn-next" hidden style="margin-top:0.8rem"></div>
       <div id="sn-log" style="margin-top:0.8rem"></div>
     </section>
@@ -97,44 +106,44 @@ export async function render(root) {
   const stream = logStream($('#sn-log'));
 
   function renderDrivesPicker() {
-    const selectable = devices.filter((d) => !d.os_disk);
-    const osDisks = devices.filter((d) => d.os_disk);
+    const selectable = devices.filter((d) => !protectedReason(d));
+    const osDisks = devices.filter(protectedReason);
 
     const checkItems = selectable.map((d) => {
       const isSel = selectedPaths.includes(d.path);
       return `
-        <label style="display:flex;align-items:center;gap:0.5rem;padding:0.4rem 0.6rem;background:var(--well);border-radius:4px;cursor:pointer">
+        <label class="sn-drive">
           <input type="checkbox" data-path="${esc(d.path)}"${isSel ? ' checked' : ''} class="sn-drv-chk">
           <span class="mono" style="font-weight:600">${esc(d.path)}</span>
-          <span class="micro">${esc(d.model || d.kname)} (${edu.fmtBytes(d.size_bytes)})</span>
+          <span class="micro">${esc(d.model || d.kname)} · ${edu.fmtBytes(d.size_bytes)} · Serial ${esc(d.serial || "unknown")}</span>
           <span class="grow"></span>
           ${chip(isSel ? 'ok' : 'idle', edu.diskTypeLabel(d))}
         </label>`;
     }).join('');
 
     const osItems = osDisks.map((d) => `
-      <div style="display:flex;align-items:center;gap:0.5rem;padding:0.4rem 0.6rem;background:var(--well);opacity:0.6;border-radius:4px">
-        <input type="checkbox" disabled>
+      <div class="sn-drive locked">
+        <input type="checkbox" disabled aria-label="Locked ${esc(d.path)}">
         <span class="mono" style="font-weight:600">${esc(d.path)}</span>
         <span class="micro">${esc(d.model || d.kname)} (${edu.fmtBytes(d.size_bytes)})</span>
         <span class="grow"></span>
-        <span class="chip err"><span class="dot"></span>OS DISK · LOCKED</span>
+        <span class="chip err"><span class="dot"></span>${esc(protectedReason(d).toUpperCase())} · LOCKED</span>
       </div>`).join('');
 
     $('#sn-drives-picker').innerHTML = card({
-      num: '01', title: 'Target Drives Selection', eyebrow: `${selectedPaths.length} DRIVES SELECTED`,
+      num: '01', title: 'Select drives', eyebrow: 'TARGETS',
       children: `
-        <p class="fact">Select the drives you wish to sanitize. OS drives hosting the live system cannot be selected.</p>
+        <p class="fact">Only select drives whose contents can be permanently erased. <span id="sn-count" role="status"></span></p>
         <div style="display:flex;flex-direction:column;gap:0.4rem;margin:0.8rem 0">
-          ${checkItems || '<p class="dim">No non-OS drives available.</p>'}
+          ${checkItems || '<p class="dim">No selectable drives.</p>'}
           ${osItems}
         </div>
         <label style="display:flex;gap:0.5rem;align-items:center;margin-top:0.6rem;cursor:pointer">
-          <input type="checkbox" id="sn-unmount-all"${unmountOpt ? ' checked' : ''}> unmount partitions for me
+          <input type="checkbox" id="sn-unmount-all"${unmountOpt ? ' checked' : ''}> Allow the worker to unmount selected partitions
         </label>
         <label style="display:flex;gap:0.5rem;align-items:center;margin-top:0.4rem;cursor:pointer">
           <input type="checkbox" id="sn-wipe-parts"${wipePartsOpt ? ' checked' : ''}>
-          delete partitions first (unmounted drives only)
+          Delete partition tables first on unmounted drives
         </label>
         <p class="fhint">${esc(edu.OPTION_DOES.partitions)}</p>
       `,
@@ -148,7 +157,11 @@ export async function render(root) {
         } else {
           selectedPaths = selectedPaths.filter((x) => x !== p);
         }
+        // Permissions for the previous set must not silently transfer.
+        unmountOpt = wipePartsOpt = false;
+        $('#sn-unmount-all').checked = false;
         updatePartitionOption();
+        $('#sn-count').textContent = selectedPaths.length + ' selected.';
         await loadPreset(currentPreset);
       });
     });
@@ -163,55 +176,81 @@ export async function render(root) {
       buildPlan();
     });
 
+    $('#sn-count').textContent = selectedPaths.length + ' selected.';
     updatePartitionOption();
   }
 
   function renderPresetBar() {
     const presetsList = [
-      { id: 'laptop_sale', label: 'Selling Laptop (Recommended)' },
-      { id: 'paranoid_6pass', label: 'Paranoid 6-Pass' },
-      { id: 'nist_800_88_purge', label: 'NIST SP 800-88 Purge' },
+      { id: 'paranoid_6pass', label: 'Multiple passes' },
+      { id: 'nist_800_88_purge', label: 'Controller or overwrite' },
       { id: 'quick_wipe', label: 'Quick Wipe' },
-      { id: 'chaff_conceal', label: 'Chaff & Conceal' },
       { id: 'custom', label: 'Custom Sequence' },
     ];
 
     const buttons = presetsList.map((pr) => `
-      <button type="button" data-preset="${pr.id}" class="${currentPreset === pr.id ? 'on' : ''}">${pr.label}</button>
+      <button type="button" data-preset="${pr.id}" aria-pressed="${currentPreset === pr.id}" class="${currentPreset === pr.id ? 'on' : ''}">${pr.label}</button>
     `).join('');
 
     $('#sn-preset-bar').innerHTML = card({
-      num: '02', title: 'Sequence Preset Template', eyebrow: 'PREDEFINED OR CUSTOM STEPS',
+      num: '02', title: 'Choose a plan', eyebrow: 'PREDEFINED OR CUSTOM STEPS',
       children: `
         <div class="seg" id="sn-preset-seg" style="flex-wrap:wrap">
           ${buttons}
         </div>
         <p class="fhint" style="margin-top:0.6rem">${esc(edu.PRESET_DOES[currentPreset] || '')}</p>
+        <p class="fhint">ATA firmware erase and temporary disk file steps are unavailable. Use Chaff for a separate folder of synthetic files.</p>
       `,
     });
 
     $('#sn-preset-seg')?.addEventListener('click', async (e) => {
       const b = e.target.closest('button[data-preset]');
-      if (!b) return;
+      if (!b || active) return;
       currentPreset = b.dataset.preset;
       renderPresetBar();
+      $('#sn-preset-seg button[aria-pressed=true]')?.focus();
       await loadPreset(currentPreset);
     });
   }
 
-  async function loadPreset(presetName) {
-    if (!selectedPaths.length) {
-      pipelinePlan = { targets: [], blockers: ['No drives selected.'], confirmation: { word: 'DESTROY', devices: [] } };
-      syncPartitionStep();
-      renderPipelineCards();
-      renderSafety();
-      return;
-    }
-    const res = await api.pipelinePresets(presetName, JSON.stringify(selectedPaths));
-    pipelinePlan = typeof res === 'string' ? JSON.parse(res) : res;
-    syncPartitionStep();
+  function pendingReview() {
+    reviewing = true;
+    $('#sn-safety').innerHTML = '<p role="status">Checking drive identities and required steps…</p>';
+    return ++generation;
+  }
+
+  function reviewFailure(message) {
+    reviewing = false;
+    pipelinePlan = { targets: [], error: message };
     renderPipelineCards();
     renderSafety();
+  }
+
+  async function loadPreset(presetName) {
+    if (active) return;
+    const request = pendingReview();
+    pipelinePlan = null;
+    renderPipelineCards();
+    if (!selectedPaths.length) {
+      reviewFailure('Select a drive to review its steps.');
+      return;
+    }
+    try {
+      const raw = await api.pipelinePresets(presetName, JSON.stringify(selectedPaths));
+      if (request !== generation) return;
+      const proposed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (!proposed?.targets?.length || proposed.error) {
+        reviewFailure(proposed?.error || 'No plan returned. Rescan the drives.');
+        return;
+      }
+      pipelinePlan = proposed;
+      if (presetName === 'custom') {
+        for (const target of proposed.targets) target.steps = [];
+      }
+      await buildPlan();
+    } catch {
+      if (request === generation) reviewFailure('Could not load the selected plan. Rescan the drives.');
+    }
   }
 
   function renderPipelineCards() {
@@ -238,7 +277,7 @@ export async function render(root) {
           : '';
 
         return `
-          <div style="display:flex;align-items:center;gap:0.8rem;padding:0.6rem 0.8rem;background:var(--well);border-radius:4px;margin-bottom:0.4rem">
+          <div class="sn-step">
             <span class="mono" style="font-weight:700">#${s.n}</span>
             ${badge}
             <div style="display:flex;flex-direction:column;flex:1">
@@ -247,9 +286,9 @@ export async function render(root) {
             </div>
             <span class="micro">${fmtDur(s.est_s)}</span>
             <div style="display:flex;gap:0.2rem">
-              <button type="button" class="btn ghost btn-step-up" data-tidx="${tIdx}" data-sidx="${sIdx}" ${sIdx === 0 || pinned ? 'disabled' : ''} title="Move Step Up">▲</button>
-              <button type="button" class="btn ghost btn-step-dn" data-tidx="${tIdx}" data-sidx="${sIdx}" ${sIdx === t.steps.length - 1 || pinned ? 'disabled' : ''} title="Move Step Down">▼</button>
-              <button type="button" class="btn danger btn-step-del" data-tidx="${tIdx}" data-sidx="${sIdx}" ${pinned ? 'disabled' : ''} title="Remove Step">✕</button>
+              <button type="button" class="btn ghost btn-step-up" data-tidx="${tIdx}" data-sidx="${sIdx}" ${sIdx === 0 || pinned || t.steps[sIdx - 1]?.kind === 'wipe_partitions' ? 'disabled' : ''} title="Move Step Up" aria-label="Move Step Up · ${sIdx+1} · ${esc(t.device)}">▲</button>
+              <button type="button" class="btn ghost btn-step-dn" data-tidx="${tIdx}" data-sidx="${sIdx}" ${sIdx === t.steps.length - 1 || pinned ? 'disabled' : ''} title="Move Step Down" aria-label="Move Step Down · ${sIdx+1} · ${esc(t.device)}">▼</button>
+              <button type="button" class="btn danger btn-step-del" data-tidx="${tIdx}" data-sidx="${sIdx}" ${pinned ? 'disabled' : ''} title="Remove Step" aria-label="Remove Step · ${sIdx+1} · ${esc(t.device)}">✕</button>
             </div>
           </div>
         `;
@@ -257,7 +296,6 @@ export async function render(root) {
 
       // Add Step Options
       const isNvmeWithReset = dev.disk_type === 'nvme_with_reset' || (dev.is_nvme && dev.has_reset);
-      const isSata = !dev.is_nvme;
 
       const addOptions = [
         '<option value="">+ Add Step to this Drive...</option>',
@@ -265,14 +303,9 @@ export async function render(root) {
         isNvmeWithReset
           ? '<option value="nvme_reset">NVMe Reset / Hardware Sanitize</option>'
           : '<option value="nvme_reset" disabled>NVMe Reset (Not supported on this drive)</option>',
-        isSata
-          ? '<option value="ata_erase">ATA Firmware Erase</option>'
-          : '<option value="ata_erase" disabled>ATA Erase (NVMe drives use NVMe Reset)</option>',
         '<option value="zeros">Write Zeros (0x00)</option>',
         '<option value="ones">Write Ones (0xFF)</option>',
         '<option value="overwrite_x">Overwrite X Times (Multi-pass)</option>',
-        '<option value="chaff_create">Create Chaff (Synthetic Decoy Files)</option>',
-        '<option value="chaff_delete">Delete Chaff</option>',
         '<option value="verify">Verify (Sampled Read-Back)</option>',
       ].join('');
 
@@ -286,7 +319,7 @@ export async function render(root) {
             ${stepsHtml || '<p class="dim">No steps configured for this drive.</p>'}
           </div>
           <div style="display:flex;align-items:center;gap:0.8rem">
-            <select class="finput sn-add-step-select" data-tidx="${tIdx}" style="max-width:320px">
+            <select class="finput sn-add-step-select" aria-label="Add a step to ${esc(t.device)}" data-tidx="${tIdx}" style="max-width:320px">
               ${addOptions}
             </select>
           </div>
@@ -299,6 +332,7 @@ export async function render(root) {
       b.addEventListener('click', (e) => {
         const tIdx = Number(b.dataset.tidx);
         const sIdx = Number(b.dataset.sidx);
+        if (active || reviewing || !pipelinePlan?.targets?.[tIdx]) return;
         const steps = pipelinePlan.targets[tIdx].steps;
         if (sIdx > 0) {
           const temp = steps[sIdx - 1];
@@ -315,6 +349,7 @@ export async function render(root) {
       b.addEventListener('click', (e) => {
         const tIdx = Number(b.dataset.tidx);
         const sIdx = Number(b.dataset.sidx);
+        if (active || reviewing || !pipelinePlan?.targets?.[tIdx]) return;
         const steps = pipelinePlan.targets[tIdx].steps;
         if (sIdx < steps.length - 1) {
           const temp = steps[sIdx + 1];
@@ -343,6 +378,7 @@ export async function render(root) {
         const kind = e.target.value;
         if (!kind) return;
         const tIdx = Number(sel.dataset.tidx);
+        if (active || reviewing || !pipelinePlan?.targets?.[tIdx]) return;
         const steps = pipelinePlan.targets[tIdx].steps;
         steps.push({
           n: steps.length + 1,
@@ -358,81 +394,101 @@ export async function render(root) {
   }
 
   async function buildPlan() {
-    if (!pipelinePlan || !pipelinePlan.targets) return;
+    if (active || !pipelinePlan?.targets?.length) return;
+    const request = pendingReview();
     syncPartitionStep();
-    const cfg = {
-      targets: pipelinePlan.targets,
-      preset: currentPreset,
-      unmount: unmountOpt,
-    };
-    const res = await api.pipelinePlan(JSON.stringify(cfg));
-    pipelinePlan = typeof res === 'string' ? JSON.parse(res) : res;
-    renderPipelineCards();
-    renderSafety();
+    try {
+      const raw = await api.pipelinePlan(JSON.stringify({
+        targets: pipelinePlan.targets, preset: currentPreset, unmount: unmountOpt,
+      }));
+      if (request !== generation) return;
+      const reviewed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (!reviewed?.targets?.length || reviewed.error) {
+        reviewFailure(reviewed?.error || 'Could not review the plan. Rescan the drives.');
+        return;
+      }
+      pipelinePlan = reviewed;
+      reviewing = false;
+      renderPipelineCards();
+      renderSafety();
+    } catch {
+      if (request === generation) reviewFailure('The review failed. Rescan the drives.');
+    }
   }
 
   function renderSafety() {
-    const blockers = pipelinePlan ? (pipelinePlan.blockers || []) : ['No plan built.'];
-    const targets = pipelinePlan ? (pipelinePlan.targets || []) : [];
-    const devicesList = targets.map((t) => t.device).join(', ');
-
+    const blockers = planBlockers(pipelinePlan, selectedPaths, devices);
+    const targets = pipelinePlan?.targets || [];
+    const summary = targets.map((t) =>
+      `<li><strong>${esc(t.device)}</strong> · ${esc(t.model || 'Unknown model')} · ${edu.fmtBytes(t.size_bytes)} · Serial ${esc(t.serial || 'unknown')}</li>`
+    ).join('');
     $('#sn-safety').innerHTML = card({
-      num: '04', title: 'Safety & Destruction Confirmation', eyebrow: 'ARMING',
-      right: raw(chip(blockers.length ? 'err' : 'ok', blockers.length ? 'BLOCKED' : 'READY TO ARM')),
+      num: '04', title: 'Review before erasing', eyebrow: 'PERMANENT DATA LOSS',
+      right: raw(chip(blockers.length ? 'err' : 'warn', blockers.length ? 'BLOCKED' : 'REVIEW REQUIRED')),
       children: `
-        <p class="fact">${esc(edu.whyTypedDestroy.body)}</p>
-        ${blockers.length ? `<div style="margin-top:0.7rem">${
-          blockers.map((b) => `<p class="fact" style="color:var(--danger)">${esc(b)}</p>`).join('')
-        }</div>` : ''}
-        <div style="margin-top:1rem" id="sn-confirm-block">
-          <p class="fact" style="margin-bottom:0.5rem">
-            Type <strong>DESTROY</strong> to permanently wipe: <span class="mono">${esc(devicesList || 'no drives')}</span>
-          </p>
+        <div role="status">${blockers.map((b) =>
+          `<p class="fact" style="color:var(--danger)">${esc(b)}</p>`).join('')}</div>
+        <ul class="sn-targets">${summary}</ul>
+        ${blockers.length ? '' : `
+          <p class="fact" id="sn-warning">These steps can permanently erase all data on the drives above. Check the serial numbers and your backups. The system may request administrator permission for the worker.</p>
+          <label for="sn-confirm-word">Type <strong>DESTROY</strong> to confirm</label>
           <div class="confirmbox">
-            <input class="finput" id="sn-confirm-word" placeholder="DESTROY" maxlength="10" spellcheck="false">
-            ${btn({ label: 'DESTROY SELECTED DRIVES', kind: 'danger', id: 'sn-confirm-go',
-                    tip: 'Starts the root worker via pkexec to execute the pipeline' })}
+            <input class="finput" id="sn-confirm-word" aria-describedby="sn-warning" autocomplete="off" maxlength="7" spellcheck="false">
+            ${btn({ label: 'Erase selected drives', kind: 'danger', id: 'sn-confirm-go', disabled: true })}
           </div>
-        </div>
+        `}
       `,
     });
 
+    const word = $('#sn-confirm-word');
     const go = $('#sn-confirm-go');
-    const check = () => {
-      const word = $('#sn-confirm-word').value.trim().toUpperCase();
-      go.setAttribute('aria-disabled',
-        blockers.length || word !== 'DESTROY' || !targets.length ? 'true' : 'false');
-    };
-    $('#sn-confirm-word')?.addEventListener('input', check);
-    go?.setAttribute('aria-disabled', 'true');
-    go?.addEventListener('click', doStart);
-  }
-
-  async function doStart() {
-    const word = $('#sn-confirm-word').value.trim().toUpperCase();
-    const targetDevs = pipelinePlan.targets.map((t) => t.device);
-
-    const ackStr = await api.wipeStart(JSON.stringify({
-      targets: pipelinePlan.targets,
-      confirm_word: word,
-      confirm_devices: targetDevs,
-      unmount: unmountOpt,
-    }));
-
-    const ack = typeof ackStr === 'string' ? JSON.parse(ackStr) : ackStr;
-    $('#sn-run-section').hidden = false;
-    const next = $('#sn-next');
-    if (next) {
-      next.hidden = true;
-      next.innerHTML = '';
-    }
-    stream.clear();
-    if (!ack.ok) {
-      stream.append(`[ERROR] ${ack.error || 'start refused'}`);
-      return;
-    }
-    stream.append('[INFO] pkexec: authorize when the system prompt appears');
-    renderExecutionProgress(0, 0, {});
+    if (!word || !go) return;
+    const canStart = () => !active && !reviewing && !state.busy && word.value === 'DESTROY'
+      && !planBlockers(pipelinePlan, selectedPaths, devices).length && go === $('#sn-confirm-go');
+    word.addEventListener('input', () => { go.disabled = !canStart(); });
+    go.addEventListener('click', async () => {
+      if (!canStart()) return;
+      active = state.awaitingWipe = true;
+      liveProgress = { currentTarget: 1 };
+      go.disabled = true;
+      word.value = '';
+      $('#sn-review').disabled = true;
+      $('#sn-run-section').hidden = false;
+      $('#sn-run-section').focus();
+      $('#sn-cancel-state').textContent = 'Waiting for the worker to acknowledge the request.';
+      $('#sn-next').hidden = true;
+      stream.clear();
+      let ack;
+      try {
+        const result = await api.wipeStart(JSON.stringify({
+          targets: pipelinePlan.targets,
+          confirm_word: 'DESTROY',
+          confirm_devices: [...selectedPaths],
+          unmount: unmountOpt,
+        }));
+        ack = typeof result === 'string' ? JSON.parse(result) : result;
+      } catch {
+        ack = {error: 'The worker did not acknowledge the request. Check its status before retrying.'};
+      }
+      if (ack?.ok !== true) {
+        if (state.busy && state.kind === 'wipe') {
+          $('#sn-cancel-state').textContent = 'Worker status uncertain. Hardware may remain active.';
+          $('#sn-cancel-pipe').disabled = false;
+          return;
+        }
+        active = state.awaitingWipe = false;
+        $('#sn-cancel-state').textContent = '';
+        $('#sn-review').disabled = false;
+        reviewFailure(ack?.error || 'The worker refused to start. Rescan the drives.');
+        stream.append('[REFUSED] ' + (ack?.error || 'Request refused.'));
+        return;
+      }
+      if (!active) return;
+      $('#sn-cancel-pipe').disabled = false;
+      $('#sn-cancel-state').textContent = 'Leave Disknot open. A hardware operation can continue after cancellation.';
+      stream.append('[INFO] Waiting for the worker. Check any system authorization prompt.');
+      renderExecutionProgress(0, 0, {});
+    });
   }
 
   function renderExecutionProgress(targetIdx, passNo, progMap) {
@@ -453,7 +509,7 @@ export async function render(root) {
 
     $('#sn-progress').innerHTML = allPasses.map((p, idx) => {
       const passNum = idx + 1;
-      const pct = progMap[passNum] ?? (progMap.done?.includes(passNum) ? 100 : 0);
+      const pct = progMap.done?.includes(passNum) ? 100 : (progMap[passNum] ?? 0);
       return `
         <div class="plane">
           <div class="plane-top">
@@ -462,16 +518,22 @@ export async function render(root) {
           </div>
           <div class="plane-track"><i style="width:${Math.round(pct)}%"></i></div>
         </div>`;
-    }).join('') + `
-      <div style="margin-top:0.8rem;display:flex;gap:0.6rem">
-        ${btn({ label: 'Cancel Pipeline', kind: 'danger', id: 'sn-cancel-pipe',
-                tip: 'Stops at the next block checkpoint or pass boundary' })}
-      </div>`;
-
-    $('#sn-cancel-pipe')?.addEventListener('click', () => api.wipeAbort());
+    }).join('');
   }
 
-  const liveProgress = { currentTarget: 1 };
+  $('#sn-cancel-pipe').addEventListener('click', async () => {
+    const cancel = $('#sn-cancel-pipe');
+    if (cancel.disabled || !active) return;
+    cancel.disabled = true;
+    const result = await api.wipeAbort().catch(() => null);
+    if (!active) return;
+    $('#sn-cancel-state').textContent = result?.ok
+      ? 'Cancellation requested. Wait for the worker to confirm. Hardware operations may continue.'
+      : 'Cancellation was not confirmed. Check the log or retry.';
+    cancel.disabled = Boolean(result?.ok);
+  });
+
+  let liveProgress = { currentTarget: 1 };
   subs.push(bus.on('line', (l) => {
     if (l.channel === 'wipe.log') {
       if ($('#sn-run-section').hidden) $('#sn-run-section').hidden = false;
@@ -502,58 +564,39 @@ export async function render(root) {
 
   subs.push(bus.on('report', ({ channel, data }) => {
     if (channel !== 'wipe.summary') return;
-    const ok = data.ok;
+    active = state.awaitingWipe = false;
+    $('#sn-cancel-pipe').disabled = true;
+    $('#sn-cancel-state').textContent = '';
+    const ok = data.ok === true;
     const canc = data.cancelled;
     stream.append(`[DONE] ${canc ? 'Pipeline cancelled by user' : (ok ? 'Pipeline completed successfully' : 'Pipeline ended with issues')}`);
     const next = $('#sn-next');
     if (next) {
       next.hidden = false;
       next.innerHTML = card({
-        num: 'N', title: 'Pipeline Finished', eyebrow: 'STATUS',
-        children: `<p class="fact">${canc ? 'Operation was cancelled.' : (ok ? 'All configured drives have been sanitized according to their respective step pipelines.' : 'Check logs for any errors.')}</p>`,
+        num: 'N', title: canc ? 'Remaining steps cancelled' : (ok ? 'Review complete' : 'Completion unverified'), eyebrow: 'STATUS',
+        children: `<p class="fact">${canc ? 'The worker stopped. Erased data cannot be restored.' : (ok ? 'The worker confirmed the selected steps. Review the results below.' : 'Hardware may still be running. Review the worker log before disconnecting the drive.')}</p>`,
       });
     }
   }));
 
   // Bootstrap data
-  const rawList = await api.deviceList();
-  let scanError = null;
-  if (Array.isArray(rawList)) {
-    devices = rawList;
-  } else if (rawList && Array.isArray(rawList.devices)) {
-    devices = rawList.devices;
-    scanError = rawList.error || null;
-  } else if (typeof rawList === 'string') {
-    const parsed = JSON.parse(rawList);
-    devices = Array.isArray(parsed) ? parsed : (parsed.devices || []);
-    scanError = Array.isArray(parsed) ? null : (parsed.error || null);
-  } else {
-    devices = [];
-    scanError = 'Disk scan returned nothing.';
+  const scan = await readDevices(api);
+  devices = scan.devices;
+  if (scan.error) {
+    root.innerHTML = emptyState({ code: '02', headline: 'Could not list disks', guidance: scan.error });
+    return () => subs.forEach((off) => off());
   }
-
-  if (scanError || !devices.length) {
-    const reason = scanError || 'Disk scan returned nothing.';
-    root.innerHTML = `
-      ${pageHeader({ exit: '02', title: 'Sanitize', lede: edu.copy.sanitizeLede,
-                     coords: 'PIPELINE · PRESETS · TOOLS · LOGS' })}
-      ${emptyState({
-        code: '02',
-        headline: 'Could not list disks',
-        guidance: reason,
-      })}
-    `;
-    return () => {};
-  }
-
-  if (!selectedPaths.length) {
-    const firstNonOs = devices.find((d) => !d.os_disk);
-    if (firstNonOs) selectedPaths.push(firstNonOs.path);
-  }
-
+  const stale = selectedPaths.some((path) => {
+    const drive = devices.find((d) => d.path === path);
+    const expected = previousSelection.find((d) => d.path === path);
+    return protectedReason(drive) || !expected || !sameDrive(drive, expected);
+  });
+  if (stale) selectedPaths = [];
   renderDrivesPicker();
   renderPresetBar();
-  await loadPreset(currentPreset);
+  if (stale) reviewFailure('Drive selection changed. Check the serial numbers and select again.');
+  else await loadPreset(currentPreset);
 
-  return () => subs.forEach((off) => off());
+  return () => { generation++; subs.forEach((off) => off()); };
 }

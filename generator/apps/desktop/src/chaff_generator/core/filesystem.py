@@ -39,10 +39,15 @@ def check_writable_dir(path: Path) -> None:
         raise ChaffError(f"Target directory does not exist: {path}")
     if not path.is_dir():
         raise ChaffError(f"Target is not a directory: {path}")
-    probe = path / f"{_PROBE_PREFIX}{uuid.uuid4().hex[:8]}"
+    probe = path / f"{_PROBE_PREFIX}{uuid.uuid4().hex}"
     try:
-        probe.write_text("probe", encoding="utf-8")
-        probe.unlink()
+        # Never follow or truncate a file already present at the probe name.
+        handle = probe.open("x", encoding="utf-8")
+        try:
+            with handle:
+                handle.write("probe")
+        finally:
+            probe.unlink()
     except PermissionError as exc:
         raise ChaffError(
             f"Permission denied writing to {path}. Choose a writable directory "

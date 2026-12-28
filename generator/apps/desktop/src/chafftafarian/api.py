@@ -28,8 +28,9 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QWidget
 
 from chaff_generator.cleanup.manager import CleanupManager
+from chaff_generator.core.engine import GenerationReview
 from chaff_generator.core.errors import ChaffError
-from chaff_generator.core.models import CompletionAction, dict_to_config
+from chaff_generator.core.models import CompletionAction, GenerationConfig, dict_to_config
 from chaff_generator.manifest.reader import discover_runs, read_manifest
 from chaff_generator.manifest.verifier import (
     VerificationMode,
@@ -42,10 +43,10 @@ from .tail import FileTail
 from .wipe import inventory, safety
 from .wipe import plan as wipe_plan_mod
 from .wipe.ata import probe_ata
-from .wipe.nvme import parse_sanicap_from_id_ctrl, parse_sanitize_log, result_or_none
+from .wipe.nvme import parse_sanitize_log, result_or_none
 from .wipe.smart import probe_smart
-from .wipe.tools import SubprocessToolRunner
-from .worker_spawn import WipeWorkerProc, relaunch_argv
+from .wipe.tools import SubprocessToolRunner, ToolResult, ToolRunner, in_flatpak
+from .worker_spawn import WipeWorkerProc, probe_argv, relaunch_argv
 
 # The screenshot-harness views; the frontend routes #/<view> to these.
 VIEWS = ("drives", "sanitize", "chaff", "runs", "settings", "dispatch")
@@ -56,6 +57,63 @@ TOOLS = ("nvme", "pkexec", "lsblk", "findmnt", "smartctl", "hdparm", "wipefs", "
 
 def _dumps(obj: object) -> str:
     return json.dumps(obj, ensure_ascii=False, default=str)
+
+
+class _ProbedRunner:
+    """Fallback wrapper for read-only GUI inspection after privileged probe.
+
+    lsblk and findmnt always run live. Cached root probe entries are used only
+    when the unprivileged live call is refused with permission denied AND the
+    live device path, serial, and byte size still match the probed snapshot.
+    The root wipe worker never uses this wrapper.
+    """
+
+    def __init__(
+        self,
+        base: ToolRunner,
+        probe_data: dict[str, dict] | None,
+        live_identities: dict[str, tuple[str | None, int]] | None = None,
+    ) -> None:
+        self._base = base
+        self._probe = probe_data or {}
+        self._live = live_identities or {}
+
+    def _lookup_key(self, argv: list[str]) -> tuple[str, str] | None:
+        if len(argv) >= 3 and argv[:2] == ["nvme", "id-ctrl"]:
+            return argv[2], "id_ctrl"
+        if len(argv) >= 3 and argv[:2] == ["nvme", "sanitize-log"]:
+            return argv[2], "sanitize_log"
+        if len(argv) >= 2 and argv[0] == "smartctl":
+            return argv[-1], "smartctl"
+        if len(argv) >= 3 and argv[:2] == ["hdparm", "-I"]:
+            return argv[2], "hdparm"
+        return None
+
+    def run(self, argv: list[str], timeout: float | None = None) -> ToolResult:
+        result = self._base.run(argv, timeout=timeout)
+        if result.ok or not self._probe:
+            return result
+        blob = f"{result.stderr}\n{result.stdout}".lower()
+        if "permission denied" not in blob:
+            return result
+        match = self._lookup_key(argv)
+        if match is None:
+            return result
+        path, field = match
+        entry = self._probe.get(path)
+        live_id = self._live.get(path)
+        if not isinstance(entry, dict) or live_id is None:
+            return result
+        if (entry.get("serial"), entry.get("size_bytes")) != live_id:
+            return result
+        packed = entry.get(field)
+        if not isinstance(packed, dict):
+            return result
+        return ToolResult(
+            rc=int(packed.get("rc", 1)),
+            stdout=str(packed.get("stdout", "")),
+            stderr=str(packed.get("stderr", "")),
+        )
 
 
 class Api(QObject):
@@ -71,11 +129,14 @@ class Api(QObject):
         self._app_settings: dict = config.load_app_settings()
         self._chaff_thread: QThread | None = None
         self._chaff_worker: ChaffWorker | None = None
+        self._chaff_preview: tuple[GenerationConfig, GenerationReview] | None = None
         self._verify_busy = False
         self._wipe_proc: WipeWorkerProc | None = None
         self._runner = SubprocessToolRunner()
+        self._privileged_probe: dict[str, dict] | None = None
         self._tail: FileTail | None = None
         self._wipe_log: Path | None = None
+        self._wipe_result: dict | None = None
 
     # ---------------------------------------------------------- util / core
 
@@ -96,7 +157,32 @@ class Api(QObject):
         self._app_settings = config.load_app_settings()
 
     def _tools(self) -> dict[str, str | None]:
+        if in_flatpak():
+            found: dict[str, str | None] = {name: None for name in TOOLS}
+            script = "; ".join(
+                f'printf "%s=%s\\n" {name} "$(command -v {name} 2>/dev/null || true)"'
+                for name in TOOLS
+            )
+            res = self._runner.run(["flatpak-spawn", "--host", "sh", "-c", script], timeout=10)
+            if res.ok:
+                for line in res.stdout.splitlines():
+                    name, sep, path = line.partition("=")
+                    if sep and name in found and path.strip():
+                        found[name] = path.strip()
+            return found
         return {name: shutil.which(name) for name in TOOLS}
+
+    def _read_runner(
+        self, devices: list[inventory.DeviceInfo] | None = None
+    ) -> ToolRunner:
+        if not self._privileged_probe:
+            return self._runner
+        live = (
+            {d.path: (d.serial, d.size_bytes) for d in devices}
+            if devices is not None
+            else {d.path: (d.serial, d.size_bytes) for d in inventory.list_devices(self._runner)}
+        )
+        return _ProbedRunner(self._runner, self._privileged_probe, live)
 
     # -- busy state: one operation at a time, chaff or wipe ------------------
 
@@ -104,7 +190,8 @@ class Api(QObject):
         return self._chaff_thread is not None and self._chaff_thread.isRunning()
 
     def _wipe_busy(self) -> bool:
-        return self._wipe_proc is not None and self._wipe_proc.is_busy()
+        # A stopped subprocess may still have pending events on the Qt queue.
+        return self._wipe_proc is not None
 
     def _busy(self) -> bool:
         return self._chaff_busy() or self._wipe_busy()
@@ -153,6 +240,8 @@ class Api(QObject):
             "busy": self._busy(),
             "kind": self._kind(),
             "root": os.geteuid() == 0,
+            "in_flatpak": in_flatpak(),
+            "privileged_probe": bool(self._privileged_probe),
             "app_settings": {
                 "allow_non_nvme": bool(self._app_settings.get("allow_non_nvme", False)),
                 "default_target": self._app_settings.get("default_target", ""),
@@ -167,8 +256,20 @@ class Api(QObject):
         return self._guard(self._chaff_preflight, config_json)
 
     def _chaff_preflight(self, config_json: str) -> str:
-        cfg = dict_to_config(json.loads(config_json or "{}"))
-        summary = preflight_sync(cfg)
+        self._chaff_preview = None
+        if self._busy():
+            return _dumps({"ok": False, "error": "busy"})
+        try:
+            cfg = dict_to_config(json.loads(config_json or "{}"))
+            directory = GenerationReview.identify(cfg.target.path)
+            summary = preflight_sync(cfg)
+            if not summary.requested_bytes or summary.requested_bytes < 0:
+                raise ChaffError("No payload fits above the reserve.")
+            review = GenerationReview(directory, summary.requested_bytes)
+            review.check_directory(cfg.target.path)
+            self._chaff_preview = cfg, review
+        except ChaffError as exc:
+            return _dumps({"ok": False, "error": str(exc)})
         from dataclasses import asdict
 
         return _dumps({"ok": True, **asdict(summary)})
@@ -178,6 +279,7 @@ class Api(QObject):
         return self._guard(self._chaff_start, config_json)
 
     def _chaff_start(self, config_json: str) -> str:
+        preview, self._chaff_preview = self._chaff_preview, None
         if self._busy():
             return _dumps({"ok": False, "error": "busy"})
         try:
@@ -185,8 +287,18 @@ class Api(QObject):
         except ChaffError as exc:
             return _dumps({"ok": False, "error": f"invalid config: {exc}"})
 
+        if preview is None or cfg != preview[0]:
+            return _dumps(
+                {"ok": False, "error": "Run Preflight for these settings before starting."}
+            )
+        review = preview[1]
+        try:
+            review.check_directory(cfg.target.path)
+        except ChaffError as exc:
+            return _dumps({"ok": False, "error": str(exc)})
+
         self._chaff_thread = QThread(self)
-        self._chaff_worker = ChaffWorker(cfg)
+        self._chaff_worker = ChaffWorker(cfg, review=review)
         self._chaff_worker.moveToThread(self._chaff_thread)
         self._chaff_thread.started.connect(self._chaff_worker.run)
         self._chaff_worker.chaff_event.connect(lambda text: self.lineReady.emit("chaff", text))
@@ -248,35 +360,23 @@ class Api(QObject):
 
     # ------------------------------------------------------------- devices
 
-    def _device_scan(self) -> tuple[list[dict], str | None]:
-        """Inventory + safety marks + sanitize caps, plus the scan error."""
-        scan = inventory.scan_devices(self._runner)
-        devices = inventory.enrich_with_nvme(scan.devices, self._runner)
-        return self._device_payload(devices), scan.error
-
-    def _device_list(self) -> list[dict]:
+    def _device_list(self, scan: inventory.DeviceScan | None = None) -> list[dict]:
         """Inventory + safety marks + sanitize caps, as the DRIVES view
         renders them. Never raises: a failed probe degrades to unknown."""
-        devices, _error = self._device_scan()
-        return devices
-
-    def _device_payload(self, devices: list) -> list[dict]:
+        scan = scan or inventory.scan_devices(self._runner)
+        if scan.error:
+            return []
+        reader = self._read_runner(scan.devices)
+        devices = inventory.enrich_with_nvme(scan.devices, reader)
         try:
-            os_knames = safety.os_disk_knames(self._runner)
+            os_knames, system_verified = safety.system_disks(self._runner)
         except Exception:
-            os_knames = set()
+            os_knames, system_verified = set(), False
         out = []
         for dev in devices:
             caps = None
-            if dev.is_nvme:
-                raw = result_or_none(self._runner.run(["nvme", "id-ctrl", dev.path], timeout=30))
-                parsed = parse_sanicap_from_id_ctrl(raw or "")
-                caps = {
-                    "supported": parsed.supported,
-                    "block_erase": parsed.block_erase,
-                    "crypto_erase": parsed.crypto_erase,
-                    "overwrite": parsed.overwrite,
-                }
+            if dev.is_nvme and dev.sanitize_caps is not None:
+                caps = dict(dev.sanitize_caps)
             has_reset = dev.has_reset or bool(caps and caps.get("supported"))
             disk_type = dev.disk_type
             if dev.is_nvme:
@@ -294,7 +394,11 @@ class Api(QObject):
                     "rotational": dev.rotational,
                     "has_reset": has_reset,
                     "disk_type": disk_type,
-                    "os_disk": dev.kname in os_knames,
+                    "os_disk": dev.kname in os_knames
+                    or bool(set(dev.mountpoints()).intersection(safety._CRITICAL_MOUNTS)),
+                    "system_verified": system_verified,
+                    "ambiguous_scope": dev.ambiguous_scope,
+                    "mounts_verified": dev.mounts_verified,
                     "mounted": dev.mounted,
                     "swap": dev.swap,
                     "mountpoints": dev.mountpoints(),
@@ -316,13 +420,12 @@ class Api(QObject):
     @Slot(result=str)
     def deviceList(self) -> str:
         return self._guard(
-            self._device_list_json,
-            fallback='{"devices": [], "error": "internal error"}',
+            self._device_list_json, fallback=_dumps({"devices": [], "error": "Disk scan failed."})
         )
 
     def _device_list_json(self) -> str:
-        devices, error = self._device_scan()
-        return _dumps({"devices": devices, "error": error})
+        scan = inventory.scan_devices(self._runner)
+        return _dumps({"devices": self._device_list(scan), "error": scan.error})
 
     @Slot(result=str)
     def relaunchAsRoot(self) -> str:
@@ -334,6 +437,8 @@ class Api(QObject):
         Quitting while pkexec is still starting unmounts the AppImage and
         the password dialog never appears. A failure stays on screen.
         """
+        if self._busy():
+            return _dumps({"ok": False, "error": "Wait for the current operation to finish."})
         if os.geteuid() == 0:
             return _dumps({"ok": True, "error": None, "already_root": True})
         try:
@@ -369,6 +474,59 @@ class Api(QObject):
             QTimer.singleShot(400, app.quit)
         return _dumps({"ok": True, "error": None})
 
+    @Slot(result=str)
+    def probePrivileged(self) -> str:
+        return self._guard(self._probe_privileged)
+
+    def _probe_privileged(self) -> str:
+        """Run the read-only headless probe via pkexec and store snapshots."""
+        if self._busy():
+            return _dumps({"ok": False, "error": "Wait for the current operation to finish."})
+        try:
+            proc = subprocess.Popen(
+                probe_argv(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self._privileged_probe = None
+            return _dumps({"ok": False, "error": str(exc)})
+
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        while proc.poll() is None:
+            if app is not None:
+                app.processEvents()
+            try:
+                proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                continue
+        stdout = (proc.stdout.read() if proc.stdout is not None else "") or ""
+        stderr = (proc.stderr.read() if proc.stderr is not None else "") or ""
+        if proc.returncode != 0:
+            self._privileged_probe = None
+            detail = (stderr or stdout).strip() or (
+                f"pkexec exited {proc.returncode} with no message"
+            )
+            return _dumps({"ok": False, "error": detail})
+        try:
+            payload = json.loads(stdout)
+        except ValueError:
+            self._privileged_probe = None
+            return _dumps({"ok": False, "error": "Privileged probe did not return valid JSON."})
+        devices = payload.get("devices") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(
+            devices, dict
+        ):
+            self._privileged_probe = None
+            err = payload.get("error") if isinstance(payload, dict) else None
+            return _dumps({"ok": False, "error": str(err or "Privileged probe failed.")})
+        self._privileged_probe = devices
+        return _dumps({"ok": True, "error": None})
+
     @Slot(str, result=str)
     def deviceDetail(self, path: str) -> str:
         return self._guard(self._device_detail, path)
@@ -381,11 +539,10 @@ class Api(QObject):
 
     def _enrich_detail(self, dev: dict) -> dict:
         """Additive inspect fields. Failures are nulls, not exceptions."""
+        reader = self._read_runner()
         last = None
         if dev.get("is_nvme"):
-            raw = result_or_none(
-                self._runner.run(["nvme", "sanitize-log", dev["path"]], timeout=15)
-            )
+            raw = result_or_none(reader.run(["nvme", "sanitize-log", dev["path"]], timeout=15))
             if raw:
                 entry = parse_sanitize_log(raw)
                 last = {
@@ -393,13 +550,13 @@ class Api(QObject):
                     "media_modified": entry.media_modified,
                     "percent": round(entry.percent, 1),
                 }
-        smart, smart_error = probe_smart(self._runner, dev["path"])
+        smart, smart_error = probe_smart(reader, dev["path"])
         dev["last_sanitize"] = last
         dev["smart"] = smart
         dev["smart_error"] = smart_error
         dev["ata"] = None
         if not dev.get("is_nvme"):
-            ata = probe_ata(self._runner, dev["path"])
+            ata = probe_ata(reader, dev["path"])
             dev["ata"] = ata.as_dict() if ata is not None else None
         return dev
 
@@ -428,6 +585,8 @@ class Api(QObject):
 
         info = DeviceInfo(
             kname=dev["kname"],
+            ambiguous_scope=dev.get("ambiguous_scope", False),
+            mounts_verified=dev.get("mounts_verified", False),
             path=dev["path"],
             type=dev["type"],
             size_bytes=dev["size_bytes"],
@@ -442,16 +601,17 @@ class Api(QObject):
             whole_disk_mountpoints=dev.get("whole_disk_mountpoints") or [],
         )
         parsed_caps = parse_sanicap(
-            (caps["block_erase"] << 0) | (caps["crypto_erase"] << 1) | (caps["overwrite"] << 2)
+            (caps["crypto_erase"] << 0) | (caps["block_erase"] << 1) | (caps["overwrite"] << 2)
         )
+        reader = self._read_runner()
         last_state = None
         if info.is_nvme:
-            raw = result_or_none(self._runner.run(["nvme", "sanitize-log", info.path], timeout=15))
+            raw = result_or_none(reader.run(["nvme", "sanitize-log", info.path], timeout=15))
             if raw:
                 last_state = parse_sanitize_log(raw).state
         ata_caps = None
         if not info.is_nvme:
-            ata_caps = probe_ata(self._runner, info.path) or AtaCaps()
+            ata_caps = probe_ata(reader, info.path) or AtaCaps()
         built = wipe_plan_mod.build_plan(
             info,
             parsed_caps,
@@ -465,12 +625,14 @@ class Api(QObject):
 
         verdict = safety.check_device(
             info,
-            self._runner,
+            reader,
             allow_non_nvme=bool(self._app_settings.get("allow_non_nvme")),
-            unmount_planned=bool(cfg.get("unmount")),
+            unmount_planned=cfg.get("unmount") is True,
         )
         out = built.as_dict()
-        out["blockers"] = verdict.hard_blockers + verdict.soft_blockers
+        out["blockers"] = list(
+            dict.fromkeys(built.blockers + verdict.hard_blockers + verdict.soft_blockers)
+        )
         out["confirmation"] = {"word": "DESTROY", "device": dev["path"]}
         return _dumps(out)
 
@@ -493,13 +655,17 @@ class Api(QObject):
         from .wipe.nvme import parse_sanicap
 
         paths = json.loads(device_paths_json or "[]")
+        if preset not in wipe_plan_mod.PRESETS:
+            return _dumps({"error": "Unknown preset."})
+        if not isinstance(paths, list) or not paths or len(paths) != len(set(paths)):
+            return _dumps({"error": "Select each drive exactly once."})
         devices = self._device_list()
         targets = []
         global_blockers = []
         for path in paths:
             dev_dict = next((d for d in devices if d["path"] == path), None)
             if not dev_dict:
-                continue
+                return _dumps({"error": f"Device {path} is no longer available. Rescan."})
             caps = dev_dict["sanitize"] or {
                 "supported": False,
                 "block_erase": False,
@@ -508,6 +674,8 @@ class Api(QObject):
             }
             info = DeviceInfo(
                 kname=dev_dict["kname"],
+                ambiguous_scope=dev_dict.get("ambiguous_scope", False),
+                mounts_verified=dev_dict.get("mounts_verified", False),
                 path=dev_dict["path"],
                 type=dev_dict["type"],
                 size_bytes=dev_dict["size_bytes"],
@@ -525,11 +693,12 @@ class Api(QObject):
                 whole_disk_mountpoints=dev_dict.get("whole_disk_mountpoints") or [],
             )
             parsed_caps = parse_sanicap(
-                (caps["block_erase"] << 0) | (caps["crypto_erase"] << 1) | (caps["overwrite"] << 2)
+                (caps["crypto_erase"] << 0) | (caps["block_erase"] << 1) | (caps["overwrite"] << 2)
             )
+            reader = self._read_runner()
             ata_caps = None
             if not info.is_nvme:
-                ata_caps = probe_ata(self._runner, info.path)
+                ata_caps = probe_ata(reader, info.path)
             pipeline = wipe_plan_mod.build_pipeline_for_device(
                 info,
                 preset=preset,
@@ -538,13 +707,12 @@ class Api(QObject):
             )
             verdict = safety.check_device(
                 info,
-                self._runner,
+                reader,
                 allow_non_nvme=bool(self._app_settings.get("allow_non_nvme")),
                 unmount_planned=False,
             )
-            pipeline.blockers = verdict.hard_blockers + verdict.soft_blockers
-            if verdict.hard_blockers:
-                global_blockers.extend(verdict.hard_blockers)
+            pipeline.blockers.extend(verdict.hard_blockers + verdict.soft_blockers)
+            global_blockers.extend(pipeline.blockers)
             targets.append(pipeline.as_dict())
 
         return _dumps(
@@ -567,10 +735,15 @@ class Api(QObject):
 
         cfg = json.loads(config_json or "{}")
         targets_in = cfg.get("targets") or []
+        if not isinstance(targets_in, list) or not targets_in:
+            return _dumps({"error": "No target drives selected."})
+        paths = [item.get("device") for item in targets_in]
+        if len(set(paths)) != len(paths):
+            return _dumps({"error": "Duplicate target drive. Rescan before continuing."})
         devices = self._device_list()
         targets_out = []
         global_blockers = []
-        unmount_planned = bool(cfg.get("unmount"))
+        unmount_planned = cfg.get("unmount") is True
 
         for t_in in targets_in:
             path = t_in.get("device", "")
@@ -585,6 +758,8 @@ class Api(QObject):
             }
             info = DeviceInfo(
                 kname=dev_dict["kname"],
+                ambiguous_scope=dev_dict.get("ambiguous_scope", False),
+                mounts_verified=dev_dict.get("mounts_verified", False),
                 path=dev_dict["path"],
                 type=dev_dict["type"],
                 size_bytes=dev_dict["size_bytes"],
@@ -602,11 +777,12 @@ class Api(QObject):
                 whole_disk_mountpoints=dev_dict.get("whole_disk_mountpoints") or [],
             )
             parsed_caps = parse_sanicap(
-                (caps["block_erase"] << 0) | (caps["crypto_erase"] << 1) | (caps["overwrite"] << 2)
+                (caps["crypto_erase"] << 0) | (caps["block_erase"] << 1) | (caps["overwrite"] << 2)
             )
+            reader = self._read_runner()
             ata_caps = None
             if not info.is_nvme:
-                ata_caps = probe_ata(self._runner, info.path)
+                ata_caps = probe_ata(reader, info.path)
 
             raw_steps = t_in.get("steps") or []
             steps = [
@@ -616,7 +792,7 @@ class Api(QObject):
 
             verdict = safety.check_device(
                 info,
-                self._runner,
+                reader,
                 allow_non_nvme=bool(self._app_settings.get("allow_non_nvme")),
                 unmount_planned=unmount_planned,
             )
@@ -624,12 +800,18 @@ class Api(QObject):
             for s in steps:
                 if not s.supported and s.unsupported_reason:
                     t_blockers.append(f"Step {s.n} ({s.kind}) unsupported: {s.unsupported_reason}")
-            if verdict.hard_blockers:
-                global_blockers.extend(verdict.hard_blockers)
+            if not wipe_plan_mod.verified_sequence([step.kind for step in steps]):
+                t_blockers.append(wipe_plan_mod.READBACK_HOLD)
+            if not steps:
+                t_blockers.append(f"{path}: no steps configured.")
+            if not safety.matches_identity(info, t_in):
+                t_blockers.append(f"{path}: drive identity or capacity changed. Rescan.")
+            global_blockers.extend(t_blockers)
 
             target_pipeline = wipe_plan_mod.TargetPipeline(
                 device=info.path,
                 model=info.model,
+                serial=info.serial,
                 size_bytes=info.size_bytes,
                 disk_type=info.disk_type,
                 steps=steps,
@@ -656,8 +838,10 @@ class Api(QObject):
             return _dumps({"ok": False, "error": "busy"})
         cfg = json.loads(config_json or "{}")
 
+        if any(type(cfg.get(key, False)) is not bool for key in ("unmount", "dry_run")):
+            return _dumps({"ok": False, "error": "Invalid plan options."})
         # Multi-target pipeline execution
-        if cfg.get("targets"):
+        if "targets" in cfg:
             plan = json.loads(self._pipeline_plan(json.dumps(cfg)))
             if plan.get("error"):
                 return _dumps({"ok": False, "error": plan["error"]})
@@ -668,7 +852,7 @@ class Api(QObject):
             conf_devs = cfg.get("confirm_devices") or (
                 [cfg.get("confirm_device")] if cfg.get("confirm_device") else []
             )
-            if conf_word != "DESTROY" or set(conf_devs) != set(target_devs):
+            if conf_word != "DESTROY" or conf_devs != target_devs:
                 return _dumps({"ok": False, "error": "confirmation mismatch"})
 
             worker_cfg = {
@@ -676,16 +860,10 @@ class Api(QObject):
                 "confirmation_word": conf_word,
                 "confirmation_devices": target_devs,
                 "allow_non_nvme": bool(self._app_settings.get("allow_non_nvme")),
-                "unmount_planned": bool(cfg.get("unmount")),
+                "unmount_planned": cfg.get("unmount") is True,
                 "dry_run": bool(cfg.get("dry_run")),
             }
-            self._wipe_proc = WipeWorkerProc(worker_cfg, self)
-            self._wipe_proc.workerEvent.connect(self._on_wipe_event)
-            self._wipe_proc.finished.connect(self._on_wipe_finished)
-            self._open_wipe_log(",".join(target_devs))
-            self._wipe_proc.start()
-            self._emit_state()
-            return _dumps({"ok": True, "error": None})
+            return self._start_reviewed_worker(worker_cfg, ",".join(target_devs))
 
         # Legacy single device execution
         plan = json.loads(self._wipe_plan(json.dumps(cfg)))
@@ -696,23 +874,45 @@ class Api(QObject):
         if cfg.get("confirm_word") != "DESTROY" or cfg.get("confirm_device") != cfg.get("device"):
             return _dumps({"ok": False, "error": "confirmation mismatch"})
 
+        if any(cfg.get(key) != plan.get(key) for key in ("size_bytes", "model", "serial")):
+            return _dumps({"ok": False, "error": "Drive identity changed. Review a fresh plan."})
         worker_cfg = {
             "device": cfg.get("device"),
+            "model": plan.get("model"),
+            "serial": plan.get("serial"),
             "passes": plan.get("passes", []),
             "confirmation_word": cfg.get("confirm_word"),
             "confirmation_device": cfg.get("confirm_device"),
             "allow_non_nvme": bool(self._app_settings.get("allow_non_nvme")),
-            "unmount_planned": bool(cfg.get("unmount")),
+            "unmount_planned": cfg.get("unmount") is True,
             "verify": bool(cfg.get("verify")),
             "quick": bool(cfg.get("quick")),
             "size_bytes": plan.get("size_bytes"),
             "dry_run": bool(cfg.get("dry_run")),
         }
-        self._wipe_proc = WipeWorkerProc(worker_cfg, self)
-        self._wipe_proc.workerEvent.connect(self._on_wipe_event)
-        self._wipe_proc.finished.connect(self._on_wipe_finished)
-        self._open_wipe_log(cfg.get("device") or "unknown")
-        self._wipe_proc.start()
+        return self._start_reviewed_worker(worker_cfg, cfg.get("device") or "unknown")
+
+    def _start_reviewed_worker(self, worker_cfg: dict, devices: str) -> str:
+        if self._busy():
+            return _dumps({"ok": False, "error": "busy"})
+        self._open_wipe_log(devices)
+        proc = WipeWorkerProc(worker_cfg, self)
+        self._wipe_proc = proc
+        try:
+            proc.workerEvent.connect(self._on_wipe_event)
+            proc.finished.connect(self._on_wipe_finished)
+            proc.start()
+        except Exception:
+            if proc.is_busy():
+                self._emit_state()
+                self.lineReady.emit(
+                    "wipe.log", "[ERROR] Monitoring failed. Hardware may still be active."
+                )
+            else:
+                self._wipe_proc = None
+                proc.discard_config()
+                proc.deleteLater()
+            raise
         self._emit_state()
         return _dumps({"ok": True, "error": None})
 
@@ -723,10 +923,14 @@ class Api(QObject):
         base.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe = device.replace("/", "_").strip("_") or "device"
+        self._wipe_result = None
         self._wipe_log = base / f"wipe-{stamp}-{safe}.log"
         self._wipe_log.write_text(f"# wipe log {datetime.now(UTC).isoformat()} device={device}\n")
 
+    @Slot(str)
     def _on_wipe_event(self, event_json: str) -> None:
+        if self.sender() is not None and self.sender() is not self._wipe_proc:
+            return
         self.lineReady.emit("wipe", event_json)
         try:
             ev = json.loads(event_json)
@@ -753,6 +957,7 @@ class Api(QObject):
         elif kind == "hello":
             human = f"worker pid {ev.get('pid')} uid {ev.get('uid')}"
         elif kind == "done":
+            self._wipe_result = ev
             human = (
                 f"done ok={ev.get('ok')} cancelled={ev.get('cancelled')} "
                 f"passes {len(ev.get('passes_done') or [])}/"
@@ -768,8 +973,11 @@ class Api(QObject):
                 except OSError:
                     pass  # the live stream matters more than the archive
 
+    @Slot(int)
     def _on_wipe_finished(self, rc: int) -> None:
-        proc, self._wipe_proc = self._wipe_proc, None
+        proc = self._wipe_proc
+        if self.sender() is not None and self.sender() is not proc:
+            return
         if proc is not None:
             try:
                 proc.workerEvent.disconnect(self._on_wipe_event)
@@ -777,19 +985,35 @@ class Api(QObject):
             except Exception:
                 pass
         self.lineReady.emit("wipe.log", f"[DONE] worker exited {rc}")
-        self._emit_state()
-        self.reportReady.emit(
-            "wipe.summary",
-            _dumps(
-                {
-                    "ok": rc == 0,
-                    "cancelled": False,
-                    "exit_code": rc,
-                    "note": "per-pass detail in the event stream; the summary is "
-                    "derived from the worker exit",
-                }
-            ),
+        # A clean cancellation also exits normally. A missing terminal
+        # record, worker error or failed verification must never show success.
+        record = self._wipe_result or {}
+        self._wipe_result = None
+        cancelled = record.get("cancelled") is True
+        total = record.get("passes_total")
+        completed = record.get("passes_done")
+        ok = (
+            rc == 0
+            and record.get("ok") is True
+            and not cancelled
+            and not record.get("errors")
+            and record.get("verify_ok") is not False
+            and type(total) is int
+            and total > 0
+            and isinstance(completed, list)
+            and len(completed) == total
+            and all(type(n) is int and n == i for i, n in enumerate(completed, start=1))
         )
+        report = {**record, "ok": ok, "cancelled": cancelled, "exit_code": rc}
+        if not record:
+            report["errors"] = ["No completion record received. Check the worker log."]
+        # Keep the operation owned through the final summary. A slot receiving
+        # that signal could synchronously try to start another operation.
+        self.reportReady.emit("wipe.summary", _dumps(report))
+        self._wipe_proc = None
+        if proc is not None:
+            proc.deleteLater()
+        self._emit_state()
 
     @Slot(result=str)
     def wipeAbort(self) -> str:

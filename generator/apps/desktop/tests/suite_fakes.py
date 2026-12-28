@@ -74,7 +74,7 @@ def scripted_runner(
     lsblk_rc: int = 0,
     lsblk_stdout: str | None = None,
     lsblk_stderr: str = "",
-    id_ctrl: str = "sanicap : 0x7\n",
+    id_ctrl: str = "sanicap : 0x7\nnn : 1\ncmic : 0\n",
     sanitize_log: str = "sprog : 65535\nsstat : 0x101\n",
 ) -> ScriptedRunner:
     """Answer lsblk, findmnt, and nvme without touching a real disk."""
@@ -82,10 +82,12 @@ def scripted_runner(
 
     def respond(argv: list[str]) -> ToolResult:
         prog = argv[0]
+        if prog == "lsblk" and "-s" in argv:
+            return FakeToolRunner.ok("sdz disk")
         if prog == "lsblk":
             return ToolResult(lsblk_rc, payload if lsblk_rc == 0 else "", lsblk_stderr)
         if prog == "findmnt":
-            return FakeToolRunner.ok("")
+            return FakeToolRunner.ok("/dev/sdz1" if argv[-1] == "/" else "")
         if prog == "nvme" and "id-ctrl" in argv:
             return FakeToolRunner.ok(id_ctrl)
         if prog == "nvme" and "sanitize-log" in argv:

@@ -16,8 +16,8 @@ export function fmtBytes(n) {
 }
 
 export const copy = {
-  drivesLede: 'Attached disks, what each one is, and what Sanitize can do to it.',
-  sanitizeLede: 'This page destroys a whole disk. Pick the disk, pick the plan, type DESTROY to arm.',
+  drivesLede: 'Attached disks and their status. Check the model, size and serial number before selecting a drive.',
+  sanitizeLede: 'A wipe destroys a whole disk. Review every selected drive and step before confirming.',
   chaffLede: 'This page writes a new folder of synthetic files. It does not wipe a disk.',
   runsLede: 'This page lists chaff runs: inspect, verify, or delete them.',
   dispatchLede: 'This page lists wipe logs and chaff journals. Open one to read or tail it.',
@@ -31,6 +31,8 @@ export function driveIs(dev) {
 }
 
 export function driveRole(dev) {
+  if (dev.system_verified === false) return 'The system drive could not be verified. All drives are locked.';
+  if (dev.ambiguous_scope) return 'The drive or controller is shared. Selection is locked.';
   if (dev.os_disk) return 'This drive hosts the running OS. Sanitize will always refuse it.';
   if (dev.swap) return 'This drive has active swap. Sanitize will always refuse it.';
   if (dev.mounted) return 'This drive is mounted. Sanitize will refuse it until you unmount.';
@@ -41,7 +43,7 @@ export function sanitizeDoes(dev) {
   if (!dev.is_nvme) {
     if (dev.ata) return ataIs(dev.ata);
     return (
-      'This drive is not NVMe. Inspect it for hdparm firmware erase. ' +
+      'This drive is not NVMe. ATA firmware erase is unavailable. ' +
       'Overwrite passes need the non-NVMe setting.'
     );
   }
@@ -93,7 +95,7 @@ export function lastSanitizeIs(log) {
     never: 'This drive has never reported a completed sanitize.',
     success: 'Last sanitize completed successfully.',
     failed: 'Last sanitize completed unsuccessfully.',
-    'in-progress': 'A sanitize is in progress on this drive. Wait for it to finish, or start a wipe: starting will abort it first (sanact=0).',
+    'in-progress': 'The controller is already sanitizing this drive. Wait until it finishes.',
     unknown: 'Last sanitize state is unknown.',
   };
   let out = byState[log.state] || byState.unknown;
@@ -129,12 +131,12 @@ export const PLAN_DOES = {
 };
 
 export const PRESET_DOES = {
-  laptop_sale: 'Recommended for selling a computer: Multi-stage destruction including random shred, controller reset (if supported), zeros, forensic decoy chaff creation, chaff deletion, final zeroing, and sampled verification.',
-  paranoid_6pass: 'Six passes: hardware sanitize, zeros, ones, zeros, sanitize, zeros with trailing verification.',
-  nist_800_88_purge: 'NIST SP 800-88 Purge: Hardware Sanitize/Reset (or random shred), zeros, and verify.',
-  quick_wipe: 'Fastest sanitization: hardware sanitize or single zero pass with verify.',
-  chaff_conceal: 'Zero drive, generate synthetic decoy files to obscure slack/unallocated flash space, delete chaff, and verify.',
-  custom: 'Fully customized pipeline: select, arrange, and configure individual disk tools.',
+  laptop_sale: 'Multiple passes and temporary files. The exact sequence depends on the drive. Review each step and any missing capabilities.',
+  paranoid_6pass: 'Multiple overwrites increase wear. Hardware steps depend on the controller. Verification checks a sample of blocks.',
+  nist_800_88_purge: 'Hardware erase or an overwrite, followed by a zero pass and sampled checks. This plan provides no certificate of sanitization.',
+  quick_wipe: 'Hardware plans rely on controller status only. Zero passes include sampled checks. A controller may keep running after cancellation.',
+  chaff_conceal: 'This plan writes and removes temporary synthetic files between zero passes. Synthetic files alone cannot sanitize a drive.',
+  custom: 'Choose individual steps for each drive. Changing the drive selection or preset starts a new review.',
 };
 
 export const TOOL_DOES = {
@@ -151,6 +153,7 @@ export const TOOL_DOES = {
 };
 
 export function diskTypeLabel(dev) {
+  if (dev.is_nvme && !dev.sanitize) return 'NVMe (needs root probe)';
   const type = dev.disk_type || (dev.is_nvme ? (dev.has_reset ? 'nvme_with_reset' : 'nvme_no_reset') : (dev.rotational ? 'hdd' : 'ssd'));
   const map = {
     nvme_with_reset: 'NVMe (with Reset)',
@@ -178,12 +181,12 @@ export const OPTION_DOES = {
 };
 
 export function armDestroy(device) {
-  return `Type DESTROY and ${device} to arm. A click is not enough.`;
+  return `Check ${device} and its serial number. Type DESTROY only after reviewing every step.`;
 }
 
 export const whyTypedDestroy = {
   headline: 'Why typing DESTROY',
-  body: 'A wipe cannot be undone. Typing DESTROY and the exact device name is the arming step. A click is not enough.',
+  body: 'A wipe cannot be undone. Check every serial number and review the steps before typing DESTROY.',
 };
 
 export const mountedRefusal = {
@@ -192,8 +195,8 @@ export const mountedRefusal = {
 };
 
 export const seedDeterminism = {
-  headline: 'This seed makes the corpus reproducible',
-  body: 'The same seed, pack, and settings write the same bytes on any machine. Seed 0 draws a fresh random seed.',
+  headline: 'Use a seed for reproducible test data',
+  body: 'Zero is a fixed seed. Reuse the same number, version, pack and settings to compare runs.',
 };
 
 export const reserveMeaning = {
@@ -258,7 +261,7 @@ export const troubleshooting = [
   { happen: 'The plan skips Sanitize.',
     do: 'This controller reported no sanitize support. Overwrite passes still run. Remapped cells may retain data.' },
   { happen: 'Sanitize looks stuck.',
-    do: 'The controller is working. Large drives take tens of minutes. Cancel issues nvme sanitize --sanact=0. Current nvme-cli lists 0 as reserved; a wedged drive may need a power cycle.' },
+    do: 'The controller works independently. Cancellation stops later steps. Wait for the controller status before disconnecting the drive.' },
   { happen: 'ATA sanitize is running and you hit Cancel.',
     do: 'ATA sanitize cannot be aborted from the host. This app waits for the controller, then skips remaining passes.' },
   { happen: 'The SATA drive is frozen.',

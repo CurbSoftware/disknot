@@ -70,7 +70,7 @@ def main(config_path: Path) -> int:
             errors=summary.errors,
             duration_s=round(summary.duration_s, 2),
         )
-        return 0  # completed or cleanly cancelled
+        return 0 if summary.ok or summary.cancelled else 1
     except Exception:
         traceback.print_exc(file=sys.stderr)
         try:

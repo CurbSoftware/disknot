@@ -23,6 +23,7 @@ from chaff_generator.content.bank import load_default_pack
 from chaff_generator.content.context import RenderContext
 from chaff_generator.content.template_engine import ChaffTemplateEngine
 from chaff_generator.content.world import build_world
+from chaff_generator.core.engine import GenerationReview
 from chaff_generator.core.events import FileCompleted
 from chaff_generator.core.models import (
     FileTypeSetting,
@@ -138,6 +139,35 @@ class TestPayloadRenderer:
 
 
 class TestFillModes:
+    @pytest.mark.parametrize("mode", [TargetMode.PERCENT_FREE, TargetMode.FILL_UNTIL_RESERVE])
+    @pytest.mark.parametrize("capacity", [3, 8])
+    def test_reviewed_target_never_grows_and_can_shrink(
+        self, tmp_path: Path, monkeypatch, mode: TargetMode, capacity: int
+    ):
+        disk = FakeDisk(tmp_path, capacity=5 * MIB)
+        monkeypatch.setattr("chaff_generator.core.filesystem.free_bytes", disk)
+        initial = _storage_engine(tmp_path, mode=mode, reserve=MIB, percent=Decimal("50"))
+        preview = initial.preflight()
+        assert preview.requested_bytes
+        review = GenerationReview(GenerationReview.identify(tmp_path), preview.requested_bytes)
+        disk.capacity = capacity * MIB
+        updated = initial.preflight()
+        assert updated.requested_bytes
+        limit = min(updated.requested_bytes, preview.requested_bytes)
+        engine = ChaffEngine(initial._config, review=review)
+        make_root = engine._make_run_root
+
+        def make_root_then_free_more(path):
+            root = make_root(path)
+            disk.capacity += 2 * MIB
+            return root
+
+        monkeypatch.setattr(engine, "_make_run_root", make_root_then_free_more)
+        result = engine.generate()
+        assert result.status is RunStatus.COMPLETED
+        assert 0 < result.bytes_written <= limit
+        assert disk(tmp_path) >= MIB
+
     def test_fill_until_reserve_stops_at_reserve(self, tmp_path: Path, monkeypatch):
         disk = FakeDisk(tmp_path, capacity=6 * MIB)
         monkeypatch.setattr("chaff_generator.core.filesystem.free_bytes", disk)

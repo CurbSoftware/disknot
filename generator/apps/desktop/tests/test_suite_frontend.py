@@ -49,25 +49,42 @@ OS_DISK = {
     "serial": "OS",
 }
 
-PLAN = {
-    "device": "/dev/nvme1n1",
-    "model": "WD SN770",
-    "size_bytes": 1000204886016,
-    "passes": [
-        {
-            "n": 1,
-            "kind": "sanitize",
-            "detail": "block erase",
-            "est_s": None,
-            "action": "block-erase",
-        },
-        {"n": 2, "kind": "zeros", "detail": "overwrite with zeros", "est_s": 60, "action": None},
-    ],
-    "sanitize_supported": True,
-    "blockers": [],
-    "notes": [],
-    "confirmation": {"word": "DESTROY", "device": "/dev/nvme1n1"},
-}
+
+def pipeline_fixture(**overrides):
+    target = {
+        "device": NVME["path"],
+        "model": NVME["model"],
+        "serial": NVME["serial"],
+        "disk_type": "nvme_with_reset",
+        "size_bytes": NVME["size_bytes"],
+        "steps": [
+            {
+                "n": 1,
+                "kind": "nvme_reset",
+                "detail": "block erase",
+                "est_s": None,
+                "action": "block-erase",
+                "supported": True,
+            },
+            {
+                "n": 2,
+                "kind": "zeros",
+                "detail": "overwrite with zeros",
+                "est_s": 60,
+                "supported": True,
+            },
+        ],
+        "blockers": [],
+        **overrides,
+    }
+    plan = {"targets": [target], "blockers": []}
+    return {
+        "deviceList": {"devices": [NVME], "error": None},
+        "state": {"pendingDevices": [NVME["path"]], "pendingDriveIdentities": [NVME]},
+        "pipelinePresets": plan,
+        "pipelinePlan": plan,
+    }
+
 
 DETAIL = {
     **NVME,
@@ -192,11 +209,15 @@ def test_chaff_cards_job_preflight_ground_rules():
     assert "Job" in got["form"]
     assert "WHAT TO GENERATE AND WHERE" in got["form"]
     assert "Preflight" in got["form"]
-    assert "Writes nothing" in got["form"]
+    assert "small test file" in got["form"]
+    assert "16 MiB" in got["form"]
+    assert 'for="ch-amount"' in got["form"]
     assert "NOT RUN YET" in got["preflight"]
-    assert "writes nothing" in got["preflight"].lower()
+    assert "Changes require a new check" in got["preflight"]
     assert "Ground rules" in got["edu"]
-    assert "This seed makes the corpus reproducible" in got["edu"]
+    assert "Use a seed for reproducible test data" in got["edu"]
+    assert "Zero is a fixed seed" in got["form"] and "Zero is a fixed seed" in got["edu"]
+    assert "random" not in got["form"].lower()
     assert "This reserve is free space that must remain" in got["edu"]
     assert "Chaff is not sanitization" in got["edu"]
     assert "chaffStart" not in got["calls"]
@@ -261,15 +282,68 @@ def test_chaff_amount_mode_switches():
     assert "percent free" in got["form"]
 
 
-def test_chaff_start_without_target_runs_preflight():
-    got = ui(
-        "chaff-start",
-        {"chaffPreflight": {"ok": False, "error": "Target directory does not exist: "}},
-    )
-    assert "REFUSED" in got["preflight"]
-    assert "does not exist" in got["preflight"]
+def test_chaff_start_without_target_does_not_probe_the_working_directory():
+    got = ui("chaff-start")
+    assert "NOT RUN YET" in got["preflight"]
     assert "chaffStart" not in got["calls"]
-    assert "chaffPreflight" in got["calls"]
+    assert "chaffPreflight" not in got["calls"]
+
+
+def test_chaff_edits_picker_mode_and_autofill_invalidate_approval():
+    got = ui("chaff-flow-edits")
+    assert got["initialChecks"] == 0 and got["initialDisabled"]
+    assert got["blocked"] == [True] * 12
+    assert got["percent"] == "1" and got["picked"] == "/picked"
+    assert not got["starts"]
+
+
+def test_chaff_concurrent_checks_keep_latest_only_and_refusal_consumes_approval():
+    got = ui("chaff-flow-pending")
+    assert got["checking"] and got["ready"] and got["blocked"]
+    assert len(got["checks"]) == 2
+    assert "/latest" in got["preview"] and "/fixture" not in got["preview"]
+    assert "&lt;span class=" not in got["preview"]
+    assert got["starts"] == [got["checks"][1]]
+    assert "synthetic refusal" in got["refusal"]
+
+
+def test_chaff_refuses_missing_wrong_or_failed_preflight_results():
+    got = ui("chaff-flow-refusals")
+    assert all("REFUSED" in card for card in got["reasons"])
+    assert "offline" in got["reasons"][0]
+    assert "permission denied" in got["reasons"][2]
+    assert not got["starts"]
+
+
+def test_chaff_prevents_overlapping_starts_and_preserves_failure_before_reply():
+    got = ui("chaff-flow-start")
+    assert got["locked"] and got["disabled"] and got["retry"]
+    assert len(got["checks"]) == 1 and got["checks"] == got["starts"]
+    assert got["meta"] == "FAILED" and got["controls"] == ""
+
+
+def test_chaff_late_preflight_cannot_update_a_remounted_view():
+    got = ui("chaff-flow-navigation")
+    assert got["clear"] and got["disabled"] and not got["starts"]
+
+
+def test_chaff_return_during_start_keeps_lock_and_recovers_from_refusal():
+    got = ui("chaff-flow-return")
+    assert got["locked"] and got["blocked"] and got["retry"]
+    assert "busy" in got["refusal"]
+    assert len(got["checks"]) == 1 and got["checks"] == got["starts"]
+
+
+def test_chaff_fixed_zero_is_preserved_and_unsupported_seeds_stay_blocked():
+    got = ui("chaff-flow-seed")
+    assert got["refusals"] == [True] * 4
+    assert len(got["checks"]) == 1 and got["checks"] == got["starts"]
+    assert got["starts"][0]["seed"] == 0
+
+
+def test_chaff_other_job_requires_a_fresh_check():
+    got = ui("chaff-flow-busy")
+    assert got["disabled"] and not got["starts"]
 
 
 def test_privilege_banner_when_not_root():
@@ -304,26 +378,60 @@ def test_privilege_pkexec_failure_stays_visible():
 
 
 def test_sanitize_plan_card():
-    got = ui(
-        "sanitize",
-        {"deviceList": {"devices": [NVME], "error": None}, "wipePlan": PLAN},
-    )
-    assert "Sanitize" in (got["root"] or "")
-    assert "READY TO ARM" in (got["safety"] or "")
-    assert "/dev/nvme1n1" in (got["safety"] or "")
-    assert "DESTROY" in (got["safety"] or "")
+    got = ui("sanitize", pipeline_fixture())
+    assert "Select drives" in got["form"]
+    assert "paranoid_6pass" in got["form"]
+    assert "block erase" in got["plan"]
+    assert "overwrite with zeros" in got["plan"]
+    assert "Serial SER1" in got["safety"]
+    assert "REVIEW REQUIRED" in got["safety"]
+    assert "DESTROY" in got["safety"]
+    assert got["confirmDisabled"] is True
     assert "pipelinePresets" in got["calls"]
+    assert "pipelinePlan" in got["calls"]
 
 
-def test_sanitize_blocked():
-    blocked = {**PLAN, "blockers": ["mounted: /mnt/data: unmount first, or let the worker do it"]}
-    got = ui(
-        "sanitize",
-        {"deviceList": {"devices": [NVME], "error": None}, "wipePlan": blocked},
-    )
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"blockers": ["mounted: /mnt/data: unmount first"]}, "/mnt/data"),
+        ({"serial": "OTHER"}, "Drive identity changed"),
+        ({"steps": []}, "Every drive needs a reviewed step"),
+        ({"steps": [{"n": 1, "kind": "zeros", "supported": False}]}, "Unsupported step"),
+    ],
+)
+def test_sanitize_target_blocked(overrides, reason):
+    got = ui("sanitize", pipeline_fixture(**overrides))
     assert "BLOCKED" in got["safety"]
-    assert "/mnt/data" in got["safety"]
-    assert "pipelinePresets" in got["calls"]
+    assert reason in got["safety"]
+    assert "DESTROY" not in got["safety"]
+    assert got["confirmDisabled"] is None
+
+
+def test_sanitize_rejects_ambiguous_or_unselected_drives():
+    fixture = pipeline_fixture()
+    fixture["state"] = {}
+    got = ui("sanitize", fixture)
+    assert "Select a drive to review" in got["safety"]
+    assert "pipelinePresets" not in got["calls"]
+    fixture["deviceList"]["devices"].append(NVME)
+    assert "Ambiguous drive list" in ui("sanitize", fixture)["root"]
+
+
+def test_sanitize_rescans_after_navigation():
+    fixture = pipeline_fixture()
+    fixture["deviceList"]["devices"] = [{**NVME, "serial": "DIFFERENT"}]
+    got = ui("sanitize", fixture)
+    assert "Drive selection changed" in got["safety"]
+    assert "pipelinePresets" not in got["calls"]
+
+
+def test_sanitize_review_error():
+    fixture = pipeline_fixture()
+    fixture["pipelinePlan"] = {"error": "could not check the OS disk"}
+    got = ui("sanitize", fixture)
+    assert "could not check the OS disk" in got["safety"]
+    assert got["confirmDisabled"] is None
 
 
 def test_sanitize_lsblk_error():
@@ -333,21 +441,23 @@ def test_sanitize_lsblk_error():
     )
     assert "Could not list disks" in got["root"]
     assert "lsblk: permission denied" in got["root"]
-    assert "wipePlan" not in got["calls"]
+    assert "pipelinePresets" not in got["calls"]
 
 
-def test_sanitize_non_root_asks_for_pkexec():
-    got = ui(
-        "sanitize-start",
-        {
-            "deviceList": {"devices": [NVME], "error": None},
-            "wipePlan": PLAN,
-            "relaunchAsRoot": {"ok": False, "error": "pkexec exited 126 with no message"},
-        },
-    )
-    log = got["log"] or ""
-    assert "pkexec" in log or "password" in log or "start refused" in log or "confirmation" in log
-    assert "wipeStart" in got["calls"]
+@pytest.mark.parametrize("input_word", ["", "destroy", "DESTROY "])
+def test_sanitize_cannot_start_unconfirmed_or_relaunch_gui_as_root(input_word):
+    got = ui("sanitize-start", {**pipeline_fixture(), "input": input_word})
+    assert got["confirmDisabled"] is True
+    assert "wipeStart" not in got["calls"]
+    assert "relaunchAsRoot" not in got["calls"]
+
+
+def test_sanitize_worker_refusal_disarms_plan():
+    got = ui("sanitize-start", {**pipeline_fixture(), "input": "DESTROY"})
+    assert got["calls"].count("wipeStart") == 1
+    assert "relaunchAsRoot" not in got["calls"]
+    assert "confirmation mismatch" in got["safety"]
+    assert "DESTROY" not in got["safety"]
 
 
 def _bootstrap(root: bool) -> dict:

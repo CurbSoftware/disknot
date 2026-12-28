@@ -10,6 +10,8 @@ for a CHILDREN column (lsblk rejects it and returns no devices).
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
 
 from .nvme import nvme_list_command, parse_nvme_list_json, result_or_none
@@ -22,12 +24,6 @@ class Partition:
     size_bytes: int
     mountpoints: list[str] = field(default_factory=list)
     fstype: str | None = None
-
-
-@dataclass
-class DeviceScan:
-    devices: list[DeviceInfo]
-    error: str | None = None
 
 
 @dataclass
@@ -47,6 +43,8 @@ class DeviceInfo:
     sanitize_caps: dict | None = None  # from id-ctrl when probed
     rotational: bool = False
     has_reset: bool = False
+    ambiguous_scope: bool = False
+    mounts_verified: bool = True
     disk_type: str = "ssd"  # nvme_with_reset | nvme_no_reset | ssd | hdd | usb
 
     @property
@@ -103,11 +101,25 @@ def _flat_mountpoints(raw: object) -> list[str]:
     return []
 
 
+def _mount_evidence(values: object) -> bool:
+    """Null list entries mean unmounted. A missing column proves nothing."""
+    if not isinstance(values, list) or not values:
+        return False
+    for value in values:
+        if value is None or value == "[SWAP]":
+            continue
+        if isinstance(value, list) and _mount_evidence(value):
+            continue
+        if not isinstance(value, str) or not value.startswith("/"):
+            return False
+    return True
+
+
 def _parse_device(node: dict) -> DeviceInfo | None:
     if not isinstance(node, dict):
         return None
     kname = str(node.get("kname") or node.get("name") or "").strip()
-    if not kname or str(node.get("type")) != "disk":
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", kname) or node.get("type") != "disk":
         return None
     size = node.get("size")
     rota_raw = node.get("rota")
@@ -116,7 +128,7 @@ def _parse_device(node: dict) -> DeviceInfo | None:
         kname=kname,
         path=f"/dev/{kname}",
         type=str(node.get("type")),
-        size_bytes=int(size) if isinstance(size, (int, float)) else 0,
+        size_bytes=size if type(size) is int and size > 0 else 0,
         model=node.get("model"),
         serial=node.get("serial"),
         transport=node.get("tran"),
@@ -130,14 +142,21 @@ def _parse_device(node: dict) -> DeviceInfo | None:
         dev.swap = True
 
     def walk(parent: dict) -> None:
-        for child in parent.get("children") or []:
+        if not _mount_evidence(parent.get("mountpoints")):
+            dev.mounts_verified = False
+        children = parent.get("children", [])
+        if not isinstance(children, list):
+            dev.mounts_verified = False
+            return
+        for child in children:
             if not isinstance(child, dict):
+                dev.mounts_verified = False
                 continue
             csize = child.get("size")
             dev.partitions.append(
                 Partition(
                     name=str(child.get("name") or ""),
-                    size_bytes=int(csize) if isinstance(csize, (int, float)) else 0,
+                    size_bytes=csize if type(csize) is int and csize > 0 else 0,
                     mountpoints=_flat_mountpoints(child.get("mountpoints")),
                     fstype=child.get("fstype"),
                 )
@@ -150,18 +169,17 @@ def _parse_device(node: dict) -> DeviceInfo | None:
     return dev
 
 
+@dataclass
+class DeviceScan:
+    devices: list[DeviceInfo]
+    error: str | None = None
+
+
 def scan_devices(runner: ToolRunner, *, dev_dir: str = "/dev") -> DeviceScan:
-    """Whole disks lsblk reports, plus the reason a scan came back empty.
-
-    Never raises. zram, ram disks, and optical drives are dropped. `dev_dir`
-    rewrites the /dev prefix so tests can point at a temp directory.
-    """
-    import json
-
+    """Retain probe failures for the drive picker without inventing an empty inventory."""
     result = runner.run(_LSBLK_ARGS, timeout=15)
     if not result.ok:
-        detail = (result.stderr or "").strip() or f"lsblk exited {result.rc}"
-        return DeviceScan([], detail)
+        return DeviceScan([], result.stderr.strip() or f"lsblk exited {result.rc}")
     try:
         data = json.loads(result.stdout)
     except ValueError:
@@ -170,20 +188,33 @@ def scan_devices(runner: ToolRunner, *, dev_dir: str = "/dev") -> DeviceScan:
     if not isinstance(nodes, list):
         return DeviceScan([], "lsblk JSON had no blockdevices list.")
     devices: list[DeviceInfo] = []
+    seen: set[str] = set()
     for node in nodes:
         dev = _parse_device(node)
         if dev is None or dev.kname.startswith(("zram", "ram", "sr")):
             continue
+        if dev.kname in seen:
+            return DeviceScan([], "Ambiguous drive inventory. Rescan before continuing.")
+        seen.add(dev.kname)
         dev.path = f"{dev_dir}/{dev.kname}"
         devices.append(dev)
-    if not devices:
-        return DeviceScan([], "lsblk reported no whole disks.")
-    return DeviceScan(devices, None)
+    # A visible sibling (or duplicate serial under another controller)
+    # defeats the assumption that the reviewed path names a unique device.
+    for dev in devices:
+        prefix = dev.kname.rpartition("n")[0]
+        dev.ambiguous_scope = any(
+            sibling is not dev
+            and (
+                (dev.serial and dev.serial == sibling.serial)
+                or (dev.is_nvme and sibling.kname.startswith(prefix + "n"))
+            )
+            for sibling in devices
+        )
+    return DeviceScan(devices, None if devices else "lsblk reported no whole disks.")
 
 
 def list_devices(runner: ToolRunner, *, dev_dir: str = "/dev") -> list[DeviceInfo]:
-    """All whole disks lsblk reports. Never raises; an lsblk failure yields
-    []. Callers that need the reason use scan_devices."""
+    """Worker callers require a positive match and must refuse an empty scan."""
     return scan_devices(runner, dev_dir=dev_dir).devices
 
 

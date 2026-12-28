@@ -26,9 +26,9 @@ from chafftafarian.wipe.tools import FakeToolRunner
 
 class TestNvmeParsers:
     def test_sanitize_log_modern_lowercase(self):
-        log = nvme.parse_sanitize_log("sprog : 12345\nsstat : 0x3")
+        log = nvme.parse_sanitize_log("sprog : 12345\nsstat : 0x2")
         assert log.sprog == 12345
-        assert log.sstat == 3
+        assert log.sstat == 2
         assert log.state == "in-progress"
         assert not log.done
         assert 18.8 < log.percent < 18.9
@@ -48,15 +48,16 @@ class TestNvmeParsers:
         for sstat, state in (
             (0x0, "never"),
             (0x1, "success"),
-            (0x2, "failed"),
-            (0x3, "in-progress"),
+            (0x2, "in-progress"),
+            (0x3, "failed"),
+            (0x4, "success"),
             (0x101, "success"),
         ):
             assert nvme.SanitizeLog(0, sstat).state == state
 
     def test_sanicap_bits(self):
         caps = nvme.parse_sanicap(0b001)
-        assert caps.block_erase and not caps.crypto_erase and caps.supported
+        assert caps.crypto_erase and not caps.block_erase and caps.supported
         caps = nvme.parse_sanicap(0b011)
         assert caps.block_erase and caps.crypto_erase
         assert nvme.parse_sanicap(0).supported is False
@@ -67,7 +68,7 @@ class TestNvmeParsers:
         assert caps.block_erase and caps.crypto_erase
         # verbose hex form
         caps = nvme.parse_sanicap_from_id_ctrl("Sanitize Capabilities (SANCAP) : 0x1")
-        assert caps.block_erase and not caps.crypto_erase
+        assert caps.crypto_erase and not caps.block_erase
         # absent field -> nothing supported
         assert nvme.parse_sanicap_from_id_ctrl("vid : 1\n").supported is False
 
@@ -78,12 +79,8 @@ class TestNvmeParsers:
             "/dev/nvme1n1",
             "--sanact=2",
         ]
-        assert nvme.sanitize_command("/dev/nvme1n1", "abort") == [
-            "nvme",
-            "sanitize",
-            "/dev/nvme1n1",
-            "--sanact=0",
-        ]
+        with pytest.raises(ValueError):
+            nvme.sanitize_command("/dev/nvme1n1", "abort")
         assert nvme.sanitize_command("/dev/nvme1n1", "crypto-erase") == [
             "nvme",
             "sanitize",
@@ -319,9 +316,7 @@ class TestInventory:
     def test_lsblk_accepts_the_column_list(self):
         if not shutil.which("lsblk"):
             pytest.skip("lsblk not installed")
-        result = subprocess.run(
-            inventory._LSBLK_ARGS, capture_output=True, text=True, timeout=15
-        )
+        result = subprocess.run(inventory._LSBLK_ARGS, capture_output=True, text=True, timeout=15)
         assert result.returncode == 0, result.stderr
 
     def test_nested_mounts_count_as_mounted(self):
@@ -479,13 +474,21 @@ def os_runner(root_source="/dev/nvme0n1p2"):
     /proc/swaps (asserted by membership, never equality)."""
 
     def respond(argv):
+        if argv[0] == "lsblk" and "-s" in argv and root_source == "/dev/nvme0n1p2":
+            return FakeToolRunner.ok("nvme0n1p2 part\nnvme0n1 disk")
+        if argv[:2] == ["nvme", "id-ctrl"]:
+            return FakeToolRunner.ok("sanicap : 7\nnn : 1\ncmic : 0")
+        if argv[:2] == ["nvme", "sanitize-log"]:
+            return FakeToolRunner.ok("sprog : 65535\nsstat : 0")
         if argv[0] == "findmnt":
             return FakeToolRunner.ok(
                 f"{root_source}\n" if argv[-1] in safety._CRITICAL_MOUNTS else ""
             )
         return FakeToolRunner.ok("")
 
-    return FakeToolRunner(respond)
+    from suite_fakes import ScriptedRunner
+
+    return ScriptedRunner(respond)
 
 
 def make_dev(**kwargs):
@@ -516,9 +519,7 @@ class TestSafety:
         def respond(argv):
             if argv[0] == "findmnt":
                 return FakeToolRunner.ok(
-                    "/dev/mapper/cryptroot\n"
-                    if argv[-1] in safety._CRITICAL_MOUNTS
-                    else ""
+                    "/dev/mapper/cryptroot\n" if argv[-1] in safety._CRITICAL_MOUNTS else ""
                 )
             if argv[0] == "lsblk":
                 return FakeToolRunner.ok("cryptroot crypt\nnvme0n1p3 part\nnvme0n1 disk\n")
@@ -538,9 +539,7 @@ class TestSafety:
     def test_os_disk_strips_btrfs_subvol_suffix(self):
         def respond(argv):
             if argv[0] == "findmnt":
-                return FakeToolRunner.ok(
-                    "/dev/nvme0n1p2[/@]\n" if argv[-1] == "/" else ""
-                )
+                return FakeToolRunner.ok("/dev/nvme0n1p2[/@]\n" if argv[-1] == "/" else "")
             if argv[0] == "lsblk":
                 if argv[-1] == "/dev/nvme0n1p2":
                     return FakeToolRunner.ok("nvme0n1p2 part\nnvme0n1 disk\n")
@@ -630,7 +629,7 @@ class TestPlan:
 
     def test_crypto_action_when_supported(self):
         p = plan.build_plan(
-            make_dev(), self.caps(0b010), plan="quick", sanitize_action="crypto-erase"
+            make_dev(), self.caps(0b001), plan="quick", sanitize_action="crypto-erase"
         )
         assert p.passes[0].kind == "sanitize"
         assert p.passes[0].action == "crypto-erase"
@@ -638,13 +637,13 @@ class TestPlan:
 
     def test_crypto_falls_back_to_block_erase(self):
         p = plan.build_plan(
-            make_dev(), self.caps(0b001), plan="quick", sanitize_action="crypto-erase"
+            make_dev(), self.caps(0b010), plan="quick", sanitize_action="crypto-erase"
         )
         assert p.passes[0].action == "block-erase"
         assert any("does not support crypto erase" in n for n in p.notes)
 
     def test_block_falls_back_to_crypto(self):
-        p = plan.build_plan(make_dev(), self.caps(0b010), plan="quick")
+        p = plan.build_plan(make_dev(), self.caps(0b001), plan="quick")
         assert p.passes[0].action == "crypto-erase"
         assert any("does not support block erase" in n for n in p.notes)
 
@@ -734,7 +733,7 @@ class TestPipelinePlan:
             has_reset=True,
             disk_type="nvme_with_reset",
         )
-        caps = nvme.parse_sanicap(0b001)
+        caps = nvme.parse_sanicap(0b010)
         target = plan.build_pipeline_for_device(dev, preset="laptop_sale", caps=caps)
         kinds = [s.kind for s in target.steps]
         assert kinds == [
@@ -922,12 +921,13 @@ class TestWriter:
 
 class FakeSanitizeRunner(FakeToolRunner):
     """lsblk shows our file-backed "disk"; findmnt says nothing critical;
-    id-ctrl reports sanicap=1; sanitize-log walks to completion."""
+    id-ctrl reports one unshared namespace; sanitize-log walks to completion."""
 
-    def __init__(self, disk_path: Path, size: int, sanicap: int = 1):
+    def __init__(self, disk_path: Path, size: int, sanicap: int = 7):
         super().__init__()
         self.disk_path = disk_path
         self.sanitize_sprog = 0
+        self.sanicap = sanicap
         self.sanitize_started = False
         self.preexisting_in_progress = False
         kname = disk_path.name
@@ -952,17 +952,14 @@ class FakeSanitizeRunner(FakeToolRunner):
     def run(self, argv, timeout=None):
         self.calls.append(list(argv))
         prog = argv[0]
+        if prog == "lsblk" and "-s" in argv:
+            return FakeToolRunner.ok("sdz disk")
         if prog == "lsblk":
             return FakeToolRunner.ok(self.lsblk)
         if prog == "findmnt":
-            return FakeToolRunner.ok("")
+            return FakeToolRunner.ok("/dev/sdz1" if argv[-1] == "/" else "")
         if prog == "nvme" and argv[1] == "id-ctrl":
-            return FakeToolRunner.ok("sanicap : 1\n")
-        if prog == "nvme" and argv[1] == "sanitize" and "--sanact=0" in argv:
-            self.preexisting_in_progress = False
-            self.sanitize_started = False
-            self.sanitize_sprog = 0
-            return FakeToolRunner.ok("aborted")
+            return FakeToolRunner.ok(f"sanicap : {self.sanicap}\nnn : 1\ncmic : 0\n")
         if (
             prog == "nvme"
             and argv[1] == "sanitize"
@@ -974,12 +971,12 @@ class FakeSanitizeRunner(FakeToolRunner):
         if prog == "nvme" and argv[1] == "sanitize-log":
             if not self.sanitize_started:
                 if self.preexisting_in_progress:
-                    return FakeToolRunner.ok("sprog : 1000\nsstat : 0x3\n")
+                    return FakeToolRunner.ok("sprog : 1000\nsstat : 0x2\n")
                 return FakeToolRunner.ok("sprog : 0\nsstat : 0x0\n")
             done = min(65535, self.sanitize_sprog)
             self.sanitize_sprog = min(65535, self.sanitize_sprog + 40000)
             return FakeToolRunner.ok(
-                f"sprog : {done}\nsstat : 0x3\n"
+                f"sprog : {done}\nsstat : 0x2\n"
                 if done < 65535
                 else "sprog : 65535\nsstat : 0x101\n"
             )
@@ -988,7 +985,7 @@ class FakeSanitizeRunner(FakeToolRunner):
 
 class TestOrchestrator:
     def config(self, tmp_path, passes, **kw):
-        device = tmp_path / "fakedisk"
+        device = tmp_path / "nvme1n1"
         device.write_bytes(b"\xaa" * (writer.BLOCK_SIZE * 2 + 5000))
         control = tmp_path / "control"
         control.mkdir(exist_ok=True)
@@ -1041,7 +1038,9 @@ class TestOrchestrator:
     def test_confirmation_mismatch_refuses(self, tmp_path):
         cfg, device, _control = self.config(tmp_path, [{"kind": "zeros"}])
         cfg.confirmation_device = "/dev/someone-else"
-        summary = WipeOrchestrator(cfg, FakeSanitizeRunner(device, 1), lambda *a, **k: None).run()
+        summary = WipeOrchestrator(
+            cfg, FakeSanitizeRunner(device, cfg.size_bytes), lambda *a, **k: None
+        ).run()
         assert not summary.ok and "confirmation" in summary.errors[0]
 
     def test_cancel_mid_write(self, tmp_path):
@@ -1052,10 +1051,10 @@ class TestOrchestrator:
         ).run()
         assert summary.cancelled and not summary.ok
 
-    def test_cancel_mid_sanitize_aborts(self, tmp_path):
-        cfg, device, control = self.config(tmp_path, [{"kind": "sanitize"}])
+    def test_cancel_mid_sanitize_waits_and_skips_remaining_steps(self, tmp_path):
+        cfg, device, control = self.config(tmp_path, [{"kind": "sanitize"}, {"kind": "zeros"}])
         _events, emit = self.events()
-        runner = FakeSanitizeRunner(device, 1)
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
         # cancel as soon as the sanitize starts
         real_run = runner.run
 
@@ -1069,14 +1068,18 @@ class TestOrchestrator:
         summary = WipeOrchestrator(cfg, runner, emit).run()
         assert summary.cancelled
         aborts = [c for c in runner.calls if c[:2] == ["nvme", "sanitize"] and "--sanact=0" in c]
-        assert aborts, "expected a sanact=0 abort"
+        assert not aborts
+        assert not summary.ok and summary.passes_done == []
+        assert device.read_bytes() == b"\xaa" * cfg.size_bytes
+        assert _events[-1]["state"] == "success"
+        assert any("continues independently" in e.get("text", "") for e in _events)
 
     def test_crypto_erase_issues_sanact_4(self, tmp_path):
         cfg, device, _control = self.config(
             tmp_path, [{"kind": "sanitize", "action": "crypto-erase"}]
         )
         _events, emit = self.events()
-        runner = FakeSanitizeRunner(device, 1)
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
         summary = WipeOrchestrator(cfg, runner, emit).run()
         assert summary.ok, summary.errors
         starts = [c for c in runner.calls if c[:2] == ["nvme", "sanitize"] and "--sanact=4" in c]
@@ -1084,35 +1087,32 @@ class TestOrchestrator:
 
     def test_overwrite_issues_sanact_3(self, tmp_path):
         cfg, device, _control = self.config(tmp_path, [{"kind": "sanitize", "action": "overwrite"}])
-        runner = FakeSanitizeRunner(device, 1)
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
         summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
         assert summary.ok, summary.errors
         starts = [c for c in runner.calls if c[:2] == ["nvme", "sanitize"] and "--sanact=3" in c]
         assert starts, runner.calls
 
-    def test_in_progress_abort_then_start(self, tmp_path):
+    def test_in_progress_refused_before_any_action(self, tmp_path):
         cfg, device, _control = self.config(
             tmp_path, [{"kind": "sanitize", "action": "block-erase"}]
         )
-        events, emit = self.events()
-        runner = FakeSanitizeRunner(device, 1)
+        _events, emit = self.events()
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
         runner.preexisting_in_progress = True
         summary = WipeOrchestrator(cfg, runner, emit).run()
-        assert summary.ok, summary.errors
-        aborts = [c for c in runner.calls if c[:2] == ["nvme", "sanitize"] and "--sanact=0" in c]
-        starts = [c for c in runner.calls if c[:2] == ["nvme", "sanitize"] and "--sanact=2" in c]
-        assert aborts and starts
-        texts = [e.get("text", "") for e in events if e.get("event") == "log"]
-        assert any("already in progress" in t for t in texts)
+        assert not summary.ok and not summary.passes_done
+        assert not any(c[:2] == ["nvme", "sanitize"] for c in runner.calls)
+        assert any("already in progress" in t for t in summary.errors)
 
     def test_sanitize_failure_raises(self, tmp_path):
         cfg, device, _control = self.config(tmp_path, [{"kind": "sanitize"}])
-        runner = FakeSanitizeRunner(device, 1)
+        runner = FakeSanitizeRunner(device, cfg.size_bytes)
 
         def run_fail(argv, timeout=None):
-            if argv[1:2] == ["sanitize-log"]:
+            if runner.sanitize_started and argv[1:2] == ["sanitize-log"]:
                 runner.calls.append(list(argv))
-                return FakeToolRunner.ok("sprog : 65535\nsstat : 0x102\n")
+                return FakeToolRunner.ok("sprog : 65535\nsstat : 0x103\n")
             return FakeSanitizeRunner.run(runner, argv, timeout)
 
         runner.run = run_fail
@@ -1138,8 +1138,8 @@ class TestOrchestrator:
         data = json.loads(runner.lsblk)
         data["blockdevices"][0]["children"] = [
             {
-                "name": "fakediskp1",
-                "kname": "fakediskp1",
+                "name": "nvme1n1p1",
+                "kname": "nvme1n1p1",
                 "type": "part",
                 "size": cfg.size_bytes,
                 "mountpoints": ["/mnt/x"],
@@ -1153,7 +1153,7 @@ class TestOrchestrator:
         assert any("mount" in e.lower() for e in summary.errors)
         assert not [c for c in runner.calls if c[:2] == ["wipefs", "-a"]]
 
-    def test_wipe_partitions_warns_when_rereadpt_fails(self, tmp_path):
+    def test_wipe_partitions_stops_when_rereadpt_fails(self, tmp_path):
         cfg, device, _control = self.config(tmp_path, [{"kind": "wipe_partitions"}])
         runner = FakeSanitizeRunner(device, cfg.size_bytes)
         real_run = runner.run
@@ -1166,7 +1166,7 @@ class TestOrchestrator:
 
         runner.run = run
         summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
-        assert summary.ok, summary.errors
+        assert not summary.ok and not summary.passes_done
         assert any("rereadpt" in w for w in summary.warnings)
 
     def test_wipe_partitions_fails_when_wipefs_fails(self, tmp_path):
@@ -1277,10 +1277,12 @@ class FakeAtaRunner(FakeToolRunner):
     def run(self, argv, timeout=None):
         self.calls.append(list(argv))
         prog = argv[0]
+        if prog == "lsblk" and "-s" in argv:
+            return FakeToolRunner.ok("sdz disk")
         if prog == "lsblk":
             return FakeToolRunner.ok(self.lsblk)
         if prog == "findmnt":
-            return FakeToolRunner.ok("")
+            return FakeToolRunner.ok("/dev/sdz1" if argv[-1] == "/" else "")
         if prog == "hdparm" and "-I" in argv:
             return FakeToolRunner.ok(self.identify)
         if prog == "hdparm" and "--sanitize-block-erase" in argv:
@@ -1322,7 +1324,7 @@ class TestAtaOrchestrator:
         )
         return cfg, device, control
 
-    def test_sata_block_erase_issues_hdparm(self, tmp_path, monkeypatch):
+    def test_sata_block_erase_held_before_firmware_access(self, tmp_path, monkeypatch):
         import chafftafarian.wipe.orchestrator as orch
 
         monkeypatch.setattr(orch, "SANITIZE_POLL_S", 0)
@@ -1332,9 +1334,8 @@ class TestAtaOrchestrator:
         )
         runner = FakeAtaRunner(device, cfg.size_bytes)
         summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
-        assert summary.ok, summary.errors
-        starts = [c for c in runner.calls if "--sanitize-block-erase" in c]
-        assert starts, runner.calls
+        assert not summary.ok and plan.ATA_HOLD in summary.errors
+        assert not any(c[0] == "hdparm" for c in runner.calls)
 
     def test_sata_frozen_refuses_firmware(self, tmp_path, monkeypatch):
         import chafftafarian.wipe.orchestrator as orch
@@ -1344,12 +1345,13 @@ class TestAtaOrchestrator:
         cfg, device, _control = self.config(
             tmp_path, [{"kind": "sanitize", "action": "sata-block-erase"}]
         )
-        runner = FakeAtaRunner(device, 1, frozen=True)
+        runner = FakeAtaRunner(device, cfg.size_bytes, frozen=True)
         summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
         assert not summary.ok
-        assert any("frozen" in e for e in summary.errors)
+        assert plan.ATA_HOLD in summary.errors
+        assert not any(c[0] == "hdparm" for c in runner.calls)
 
-    def test_security_erase_set_pass_then_erase(self, tmp_path, monkeypatch):
+    def test_security_erase_never_sets_password(self, tmp_path, monkeypatch):
         import chafftafarian.wipe.orchestrator as orch
 
         monkeypatch.setattr(orch, "SANITIZE_POLL_S", 0)
@@ -1357,12 +1359,10 @@ class TestAtaOrchestrator:
         cfg, device, _control = self.config(
             tmp_path, [{"kind": "sanitize", "action": "sata-secure-erase"}]
         )
-        runner = FakeAtaRunner(device, 1)
+        runner = FakeAtaRunner(device, cfg.size_bytes)
         summary = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
-        assert summary.ok, summary.errors
-        assert any("--security-set-pass" in c for c in runner.calls)
-        assert any("--security-erase-enhanced" in c for c in runner.calls)
-        assert any("--security-disable" in c for c in runner.calls)
+        assert not summary.ok and plan.ATA_HOLD in summary.errors
+        assert not any(c[0] == "hdparm" for c in runner.calls)
 
 
 class TestMultiTargetOrchestrator:
@@ -1405,6 +1405,8 @@ class TestMultiTargetOrchestrator:
 
         class MultiRunner(FakeToolRunner):
             def run(self, argv, timeout=None):
+                if argv[0] == "lsblk" and "-s" in argv:
+                    return FakeToolRunner.ok("sdz disk")
                 if argv[0] == "lsblk":
                     return FakeToolRunner.ok(
                         json.dumps(
@@ -1437,7 +1439,7 @@ class TestMultiTargetOrchestrator:
                         )
                     )
                 if argv[0] == "findmnt":
-                    return FakeToolRunner.ok("")
+                    return FakeToolRunner.ok("/dev/sdz1" if argv[-1] == "/" else "")
                 return FakeToolRunner.ok("")
 
         events = []
@@ -1548,3 +1550,323 @@ def test_worker_module_dispatch(tmp_path):
         assert lines[0].startswith('{"event": "hello"')
     else:
         assert any('"event": "error"' in ln for ln in lines)
+
+
+@pytest.mark.parametrize("field", ["serial", "size", "model"])
+def test_same_name_replacement_aborts_before_a_pass(tmp_path, field):
+    cfg, device, _ = TestOrchestrator().config(tmp_path, [{"kind": "zeros"}])
+    runner = FakeSanitizeRunner(device, cfg.size_bytes)
+    original = runner.run
+    before = device.read_bytes()
+    inventory_reads = 0
+
+    def changing_inventory(argv, timeout=None):
+        nonlocal inventory_reads
+        if argv == inventory._LSBLK_ARGS:
+            inventory_reads += 1
+            if inventory_reads > 1:
+                raw = json.loads(runner.lsblk)
+                raw["blockdevices"][0][field] = 99 if field == "size" else "replacement"
+                return FakeToolRunner.ok(json.dumps(raw))
+        return original(argv, timeout)
+
+    runner.run = changing_inventory
+    summary = WipeOrchestrator(cfg, runner, lambda *a, **kw: None).run()
+    assert not summary.ok and "identity" in summary.errors[0]
+    assert not summary.passes_done
+    assert device.read_bytes() == before
+
+
+@pytest.mark.parametrize("defect", ["empty", "missing-confirmation", "unsupported", "missing-kind"])
+def test_incomplete_requests_refused_even_in_preview(tmp_path, defect):
+    cfg, device, _ = TestOrchestrator().config(tmp_path, [{"kind": "zeros"}], dry_run=True)
+    if defect == "missing-confirmation":
+        cfg.confirmation_device = ""
+    if defect == "empty":
+        cfg.passes = []
+    if defect == "unsupported":
+        cfg.passes[0]["supported"] = False
+    if defect == "missing-kind":
+        cfg.passes[0].pop("kind")
+    runner = FakeSanitizeRunner(device, cfg.size_bytes)
+    summary = WipeOrchestrator(cfg, runner, lambda *a, **kw: None).run()
+    assert not summary.ok and not runner.calls
+
+
+def test_critical_mount_cannot_be_waived():
+    dev = make_dev(whole_disk_mountpoints=["/boot"])
+    assert not safety.check_device(dev, os_runner("/dev/sda1"), unmount_planned=True).ok
+
+
+def test_unresolved_system_device_refuses_before_and_between_steps():
+    for root in ("", "overlay", "/dev/mapper/unresolved"):
+        assert not safety.check_device(make_dev(), os_runner(root)).ok
+        assert not safety.recheck_before_pass(make_dev(), os_runner(root), False).ok
+
+
+def test_short_write_never_reports_success(tmp_path, monkeypatch):
+    target = tmp_path / "fixture"
+    target.write_bytes(b"original")
+    monkeypatch.setattr(writer.os, "write", lambda fd, block: len(block) - 1)
+    with pytest.raises(OSError, match="short write"):
+        writer.write_pattern(str(target), "zeros", total_bytes=8)
+    assert target.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "",
+        "sstat : 0",
+        "sprog : 0",
+        "sprog : 9\nsstat : 7",
+        "sprog : 65536\nsstat : 1",
+        "sprog : 65535\nsstat : 0\nsstat : 1",
+    ],
+)
+def test_unreadable_sanitize_log_is_unknown(status):
+    entry = nvme.parse_sanitize_log(status)
+    assert entry.state == "unknown" and not entry.done
+
+
+def test_progress_alone_cannot_indicate_completion():
+    entry = nvme.parse_sanitize_log("sprog : 65535\nsstat : 2")
+    assert entry.state == "in-progress" and not entry.done and entry.percent < 100
+
+
+@pytest.mark.parametrize(
+    "swap",
+    [
+        "/dev/root partition",
+        "/dev/disk/by-id/alias partition",
+        "/var/swap file",
+        "unexpected unknown",
+    ],
+)
+def test_swap_must_have_a_proven_backing_disk(monkeypatch, swap):
+    from io import StringIO
+
+    header = "Filename Type Size Used Priority\n"
+
+    def fake_open(*args, **kwargs):
+        return StringIO(f"{header}{swap} 1024 0 -2\n")
+
+    monkeypatch.setattr(safety, "open", fake_open, raising=False)
+    runner = os_runner()
+    # A missing source lookup must fail closed even when the OS disk is known.
+    original = runner.run
+
+    def unresolved(argv, timeout=None):
+        if argv[0] == "lsblk" and argv[-1] != "/dev/nvme0n1p2":
+            return FakeToolRunner.ok("")
+        return original(argv, timeout)
+
+    runner.run = unresolved
+    assert not safety.check_device(make_dev(), runner).ok
+    assert not safety.recheck_before_pass(make_dev(), runner, False).ok
+
+
+def test_active_swap_file_protects_separate_drive(monkeypatch):
+    from io import StringIO
+
+    def fake_open(*args, **kwargs):
+        return StringIO("Filename Type Size Used Priority\n/data/swap file 100 1 -2\n")
+
+    monkeypatch.setattr(safety, "open", fake_open, raising=False)
+    runner = os_runner()
+    original = runner.run
+
+    def resolved(argv, timeout=None):
+        if argv[0] == "findmnt" and argv[-1] == "/data/swap":
+            return FakeToolRunner.ok("/dev/mapper/data")
+        if argv[0] == "lsblk" and argv[-1] == "/dev/mapper/data":
+            return FakeToolRunner.ok("dm-2 crypt\nnvme1n1p1 part\nnvme1n1 disk")
+        return original(argv, timeout)
+
+    runner.run = resolved
+    disks, verified = safety.system_disks(runner)
+    assert verified and disks == {"nvme0n1", "nvme1n1"}
+    assert not safety.check_device(make_dev(), runner, unmount_planned=True).ok
+
+
+def test_unknown_controller_status_stops_following_steps(tmp_path, monkeypatch):
+    cfg, device, _ = TestOrchestrator().config(tmp_path, [{"kind": "sanitize"}, {"kind": "zeros"}])
+    runner = FakeSanitizeRunner(device, cfg.size_bytes)
+    before = device.read_bytes()
+    original = runner.run
+
+    def lose_status(argv, timeout=None):
+        if runner.sanitize_started and argv[:2] == ["nvme", "sanitize-log"]:
+            return FakeToolRunner.ok("")
+        return original(argv, timeout)
+
+    monkeypatch.setattr("chafftafarian.wipe.orchestrator.time.sleep", lambda _: None)
+    runner.run = lose_status
+    result = WipeOrchestrator(cfg, runner, lambda *a, **k: None).run()
+    assert not result.ok and not result.passes_done and "unknown" in result.errors[0]
+    assert before == device.read_bytes()
+
+
+@pytest.mark.parametrize("capacity", [7, 4097, 8193])
+def test_sampled_readback_checks_the_actual_last_byte(tmp_path, capacity):
+    path = tmp_path / "unaligned"
+    path.write_bytes(b"\x00" * (capacity - 1) + b"\x01")
+    ok, mismatches = writer.verify_pattern(str(path), "zeros", total_bytes=capacity, sample_count=0)
+    assert not ok
+    assert mismatches[-1]["offset"] == max(0, capacity - 4096)
+
+
+@pytest.mark.parametrize("kind", ["chaff_create", "chaff_delete", "ata_erase"])
+def test_worker_rejects_suspended_steps_before_first_pass(tmp_path, kind):
+    cfg, device, _ = TestOrchestrator().config(tmp_path, [{"kind": "zeros"}, {"kind": kind}])
+    runner = FakeSanitizeRunner(device, cfg.size_bytes)
+    before = device.read_bytes()
+    summary = WipeOrchestrator(cfg, runner, lambda *a, **kw: None).run()
+    assert not summary.ok and not runner.calls and before == device.read_bytes()
+
+
+def test_multi_pass_revalidates_before_each_open(tmp_path, monkeypatch):
+    cfg, device, _ = TestOrchestrator().config(tmp_path, [{"kind": "overwrite_x"}])
+    runner = FakeSanitizeRunner(device, cfg.size_bytes)
+    opens = []
+
+    def simulate_write(*args, before_open, **kwargs):
+        before_open()
+        opens.append(args[0])
+        inventory = json.loads(runner.lsblk)
+        inventory["blockdevices"][0]["mountpoints"] = ["/simulated/remount"]
+        runner.lsblk = json.dumps(inventory)
+
+    monkeypatch.setattr("chafftafarian.wipe.orchestrator.write_pattern", simulate_write)
+    summary = WipeOrchestrator(cfg, runner, lambda *a, **kw: None).run()
+    assert not summary.ok and opens == [str(device)] and not summary.passes_done
+
+
+def test_refused_direct_open_cannot_retry_without_fresh_identity(tmp_path, monkeypatch):
+    import errno
+
+    calls = []
+    checks = []
+
+    def recheck():
+        checks.append("reviewed")
+        if calls:
+            raise RuntimeError("fixture target changed")
+
+    def refuse(path, flags):
+        calls.append(path)
+        raise OSError(errno.EINVAL, "unsupported")
+
+    target = str(tmp_path / "fixture")
+    with monkeypatch.context() as patch:
+        patch.setattr(writer.os, "open", refuse)
+        with pytest.raises(RuntimeError, match="fixture target changed"):
+            writer.write_pattern(target, "zeros", total_bytes=4096, before_open=recheck)
+    assert calls == [target] and len(checks) == 2
+
+
+def test_readback_pattern_and_failure_are_terminal(tmp_path, monkeypatch):
+    cfg, device, _ = TestOrchestrator().config(
+        tmp_path, [{"kind": "ones"}, {"kind": "verify"}, {"kind": "zeros"}]
+    )
+    runner = FakeSanitizeRunner(device, cfg.size_bytes)
+    events, emit = TestOrchestrator().events()
+    original = writer.verify_pattern
+
+    def simulate_damage(path, pattern, **kw):
+        assert pattern == "ones"
+        with device.open("r+b") as fixture:
+            fixture.write(b"mock")
+        return original(path, pattern, **kw)
+
+    monkeypatch.setattr("chafftafarian.wipe.orchestrator.verify_pattern", simulate_damage)
+    summary = WipeOrchestrator(cfg, runner, emit).run()
+    assert not summary.ok and summary.passes_done == [1] and summary.verify_ok is False
+    assert not summary.targets_done
+    assert summary.verify_mismatches == [{"offset": 0, "expected": "ones"}]
+    assert not any(e["event"] == "target_done" for e in events)
+    assert device.read_bytes().startswith(b"mock")
+
+
+def test_replaced_controller_cannot_report_success(tmp_path, monkeypatch):
+    cfg, device, _ = TestOrchestrator().config(tmp_path, [{"kind": "sanitize"}])
+    runner = FakeSanitizeRunner(device, cfg.size_bytes)
+    events, emit = TestOrchestrator().events()
+    original = runner.run
+
+    def replacement(argv, timeout=None):
+        if runner.sanitize_started and argv[:2] == ["nvme", "sanitize-log"]:
+            changed = json.loads(runner.lsblk)
+            changed["blockdevices"][0]["serial"] = "replacement"
+            runner.lsblk = json.dumps(changed)
+            return FakeToolRunner.ok("sprog : 65535\nsstat : 1\n")
+        return original(argv, timeout)
+
+    monkeypatch.setattr("chafftafarian.wipe.orchestrator.time.sleep", lambda _: None)
+    runner.run = replacement
+    result = WipeOrchestrator(cfg, runner, emit).run()
+    assert not result.ok and not result.passes_done and not result.targets_done
+    assert "identity" in result.errors[0]
+    assert not any(e.get("state") == "success" for e in events)
+
+
+def test_writer_falls_back_to_buffered_on_einval_first_write(tmp_path, monkeypatch):
+    import errno
+
+    target = tmp_path / "disk.bin"
+    target.write_bytes(b"\xaa" * 4096)
+    real_write = writer.os.write
+    calls = []
+
+    def fail_first_write(fd, data):
+        calls.append(len(data))
+        if len(calls) == 1:
+            raise OSError(errno.EINVAL, "bad alignment")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(writer.os, "write", fail_first_write)
+    stats = writer.write_pattern(str(target), "zeros", total_bytes=4096)
+    assert stats.used_direct is False
+    assert stats.bytes_written == 4096
+    assert target.read_bytes() == b"\x00" * 4096
+
+
+def test_system_blockers_reports_permission_denied():
+    from chafftafarian.wipe.tools import ToolResult
+    from suite_fakes import ScriptedRunner
+
+    dev = inventory.DeviceInfo(
+        kname="nvme1n1",
+        path="/dev/nvme1n1",
+        type="disk",
+        size_bytes=1024,
+        serial="SER1",
+        model="WD",
+        transport="nvme",
+    )
+
+    def respond(argv):
+        if argv[0] == "findmnt":
+            return FakeToolRunner.ok("/dev/sda1" if argv[-1] == "/" else "")
+        if argv[0] == "lsblk" and "-s" in argv:
+            return FakeToolRunner.ok("sda disk")
+        if argv[0] == "nvme":
+            return ToolResult(1, "", "/dev/nvme1n1: Permission denied")
+        return FakeToolRunner.ok("")
+
+    blockers = safety.system_blockers(dev, ScriptedRunner(respond))
+    assert any("Root privileges are required" in b for b in blockers)
+    assert not any("Controller status is unknown" in b for b in blockers)
+
+
+def test_secure_wipe_sh_parses_hex_sanicap_and_sstat():
+    import subprocess
+
+    script = Path(__file__).resolve().parents[4] / "wipe" / "secure_wipe.sh"
+    res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    text = script.read_text(encoding="utf-8")
+    assert "sanicap_val=$(( ${raw_sanicap:-0} ))" in text
+    assert "(( (sanicap_val & 2) != 0 ))" in text
+    assert "refuse_if_system_disk" in text
+    assert "sstat_val & 7" in text

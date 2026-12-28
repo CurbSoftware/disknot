@@ -34,6 +34,12 @@ export const api = {
     ok: false,
     error: "pkexec exited 126 with no message",
   }),
+  probePrivileged: answer("probePrivileged", {
+    ok: false,
+    error: "pkexec exited 126 with no message",
+  }),
+  pipelinePresets: answer("pipelinePresets", {error: "preset unavailable"}),
+  pipelinePlan: answer("pipelinePlan", {error: "review unavailable"}),
   wipePlan: answer("wipePlan", { error: "no device" }),
   toolsCatalog: answer("toolsCatalog", { tools: [], presets: [] }),
   pipelinePresets: async (...args) => {

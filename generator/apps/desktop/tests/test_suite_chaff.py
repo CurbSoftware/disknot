@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -95,9 +96,19 @@ def test_preflight_reports_a_read_only_filesystem(tmp_path, monkeypatch):
     def boom(self, *args, **kwargs):
         raise OSError(30, "Read-only file system")
 
-    monkeypatch.setattr(Path, "write_text", boom)
+    monkeypatch.setattr(Path, "open", boom)
     with pytest.raises(ChaffError, match="Cannot write"):
         check_writable_dir(tmp_path)
+
+
+def test_probe_collision_does_not_replace_or_remove_an_existing_file(tmp_path, monkeypatch):
+    marker = uuid.UUID(int=1)
+    monkeypatch.setattr(uuid, "uuid4", lambda: marker)
+    existing = tmp_path / f".chaff-write-probe-{marker.hex}"
+    existing.write_text("existing file")
+    with pytest.raises(ChaffError, match="Cannot write"):
+        check_writable_dir(tmp_path)
+    assert existing.read_text() == "existing file"
 
 
 def test_api_preflight_ok(api, tmp_path):
@@ -114,7 +125,7 @@ def test_api_preflight_read_only_is_not_ok(api, tmp_path):
     target.chmod(0o555)
     try:
         out = json.loads(api.chaffPreflight(_config(target)))
-        assert out == {"ok": False, "error": "internal error"}
+        assert out["ok"] is False and "Permission denied" in out["error"]
         assert list(target.iterdir()) == []
     finally:
         target.chmod(0o755)
@@ -122,12 +133,46 @@ def test_api_preflight_read_only_is_not_ok(api, tmp_path):
 
 def test_api_preflight_missing_directory_is_not_ok(api, tmp_path):
     out = json.loads(api.chaffPreflight(_config(tmp_path / "missing")))
-    assert out == {"ok": False, "error": "internal error"}
+    assert out["ok"] is False and "does not exist" in out["error"]
 
 
 def test_api_preflight_file_target_is_not_ok(api, tmp_path):
     target = tmp_path / "file"
     target.write_text("x")
     out = json.loads(api.chaffPreflight(_config(target)))
-    assert out == {"ok": False, "error": "internal error"}
+    assert out["ok"] is False and "not a directory" in out["error"]
     assert target.read_text() == "x"
+
+
+def test_bridge_refuses_unreviewed_or_changed_config(api, tmp_path, monkeypatch):
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("an unreviewed job reached the worker")
+
+    monkeypatch.setattr("chafftafarian.api.ChaffWorker", unexpected_worker)
+    original = _config(tmp_path)
+    changed = json.loads(original)
+    changed["target"]["amount"] = "2 MiB"
+    assert not json.loads(api.chaffStart(original))["ok"]
+    assert json.loads(api.chaffPreflight(original))["ok"]
+    assert not json.loads(api.chaffStart(json.dumps(changed)))["ok"]
+    assert not json.loads(api.chaffStart(original))["ok"]
+
+
+def test_bridge_refuses_a_retargeted_directory(api, tmp_path, monkeypatch):
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("a changed directory reached the worker")
+
+    monkeypatch.setattr("chafftafarian.api.ChaffWorker", unexpected_worker)
+    first = tmp_path / "first"
+    first.mkdir()
+    second = tmp_path / "second"
+    second.mkdir()
+    alias = tmp_path / "chosen"
+    alias.symlink_to(first, target_is_directory=True)
+    config = _config(alias)
+    assert json.loads(api.chaffPreflight(config))["ok"]
+    alias.unlink()
+    alias.symlink_to(second, target_is_directory=True)
+    refusal = json.loads(api.chaffStart(config))
+    assert not refusal["ok"] and "directory changed" in refusal["error"]
+    assert list(second.iterdir()) == []

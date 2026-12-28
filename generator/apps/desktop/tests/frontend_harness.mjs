@@ -174,6 +174,8 @@ class El {
     return Promise.all(pending);
   }
 
+  focus() { document.activeElement = this; }
+
   click() {
     return this.dispatch("click");
   }
@@ -278,10 +280,11 @@ function snapshot(root) {
     list: htmlOf("dr-list"),
     chip: htmlOf("dr-chip"),
     inspect: htmlOf("dr-inspect"),
-    form: htmlOf("ch-form") || htmlOf("sn-form"),
+    form: htmlOf("ch-form") || (htmlOf("sn-drives-picker") || "") + (htmlOf("sn-preset-bar") || ""),
     preflight: htmlOf("ch-preflight"),
     edu: htmlOf("ch-edu"),
-    plan: htmlOf("sn-plan"),
+    plan: htmlOf("sn-pipeline-cards"),
+    confirmDisabled: document.getElementById("sn-confirm-go")?.disabled ?? null,
     safety: htmlOf("sn-safety"),
     log: htmlOf("sn-log"),
     banner: banner ? banner.innerHTML : null,
@@ -365,6 +368,174 @@ async function main() {
     return;
   }
 
+  if (scenario.startsWith("chaff-flow-")) {
+    const { api } = await import("./frontend_stub_api.mjs");
+    const { state, bus } = await import("../frontend/js/shell.js");
+    const { render } = await import("../frontend/js/views/chaff.js");
+    state.bootstrap = { app_settings: { default_target: "/fixture" } };
+    const checks = [], starts = [];
+    const preview = (config) => ({
+      ok: true, target_path: config.target.path, requested_bytes: 16 * 1024 ** 2,
+      free_bytes: 8 * 1024 ** 3, estimated_file_count: 3,
+      formats: ["txt"], warnings: [],
+    });
+    api.chaffPreflight = async (config) => {
+      checks.push(config);
+      return preview(config);
+    };
+    api.chaffStart = async (config) => {
+      starts.push(config);
+      return { ok: false, error: "synthetic refusal" };
+    };
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const get = (name) => root.querySelector(`#ch-${name}`);
+    const check = () => get("preflight-btn").click();
+    const start = () => get("start").click();
+    const change = (name, value, event = "input") => {
+      get(name).value = value;
+      return get(name).dispatch(event);
+    };
+    const dispose = await render(root);
+    const result = { initialChecks: checks.length, initialDisabled: get("start").disabled };
+    if (scenario === "chaff-flow-edits") {
+      result.blocked = [];
+      for (const [id, value, event] of [
+        ["target", "/new"], ["amount", "24 MiB"], ["reserve", "1 GiB"],
+        ["types", "txt"], ["seed", "7"], ["profile", "mixed", "change"],
+        ["layout", "simple", "change"], ["completion", "trash", "change"],
+      ]) {
+        await check();
+        if (get("start").disabled) throw new Error("preflight unexpectedly refused");
+        await change(id, value, event);
+        result.blocked.push(get("start").disabled && !get("preflight").innerHTML.includes("CLEAR"));
+        await start();
+      }
+      await check();
+      api.pickDirectory = async () => "/picked";
+      await get("pick").click();
+      result.picked = get("target").value;
+      result.blocked.push(get("start").disabled);
+      await check();
+      await get("mode").querySelectorAll("button")[1].click();
+      result.blocked.push(get("start").disabled);
+      result.percent = get("percent").value;
+      await check();
+      await change("percent", "2");
+      result.blocked.push(get("start").disabled);
+      await check();
+      get("target").value = "/autofill";
+      await start();
+      result.blocked.push(get("start").disabled);
+    } else if (scenario === "chaff-flow-pending") {
+      let resolveFirst, resolveSecond;
+      api.chaffPreflight = config => new Promise(resolve => {
+        checks.push(config);
+        if (checks.length === 1) resolveFirst = () => resolve(preview(config));
+        else resolveSecond = () => resolve(preview(config));
+      });
+      const first = check();
+      await check();
+      await start();
+      result.checking = get("preflight-btn").disabled && get("start").disabled;
+      await change("target", "/latest");
+      const second = check();
+      resolveSecond();
+      await second;
+      resolveFirst();
+      await first;
+      result.ready = !get("start").disabled;
+      result.preview = get("preflight").innerHTML;
+      await start();
+      result.refusal = get("preflight").innerHTML;
+      result.blocked = get("start").disabled;
+      await start();
+    } else if (scenario === "chaff-flow-refusals") {
+      result.reasons = [];
+      for (const response of [
+        async () => { throw new Error("offline"); },
+        async () => ({ ok: true }),
+        async () => ({ ok: false, error: "permission denied" }),
+        async () => preview({target: {path: "/wrong"}}),
+      ]) {
+        api.chaffPreflight = response;
+        await check();
+        await start();
+        result.reasons.push(get("preflight").innerHTML);
+      }
+    } else if (scenario === "chaff-flow-start") {
+      await check();
+      let release;
+      api.chaffStart = config => new Promise(resolve => {
+        starts.push(config);
+        release = () => resolve({ ok: true });
+      });
+      const pending = start();
+      await start();
+      await check();
+      result.locked = get("start").disabled && get("amount").disabled;
+      bus.emit("report", { channel: "chaff.summary", data: { ok: false, status: "failed", error: "fixture" } });
+      release();
+      await pending;
+      result.meta = get("run-meta").textContent;
+      result.controls = get("controls").innerHTML;
+      result.disabled = get("start").disabled;
+      result.retry = !get("preflight-btn").disabled;
+    } else if (scenario === "chaff-flow-navigation") {
+      let release;
+      api.chaffPreflight = config => new Promise(resolve => {
+        checks.push(config);
+        release = () => resolve(preview(config));
+      });
+      const pending = check();
+      dispose();
+      await render(root);
+      release();
+      await pending;
+      await start();
+      result.clear = get("preflight").innerHTML.includes("NOT RUN YET");
+      result.disabled = get("start").disabled;
+    } else if (scenario === "chaff-flow-return") {
+      await check();
+      let release;
+      api.chaffStart = config => new Promise(resolve => {
+        starts.push(config);
+        release = () => resolve({ok: false, error: "busy"});
+      });
+      const pending = start();
+      dispose();
+      await render(root);
+      result.locked = get("preflight-btn").disabled && get("start").disabled;
+      await check();
+      await start();
+      release();
+      await pending;
+      result.refusal = get("preflight").innerHTML;
+      result.blocked = get("start").disabled;
+      result.retry = !get("preflight-btn").disabled;
+    } else if (scenario === "chaff-flow-seed") {
+      result.refusals = [];
+      for (const value of ["", "-1", "1.5", "9007199254740992"]) {
+        await change("seed", value);
+        await check();
+        result.refusals.push(get("start").disabled && get("preflight").innerHTML.includes("REFUSED"));
+      }
+      await change("seed", "0");
+      await check();
+      await start();
+    } else if (scenario === "chaff-flow-busy") {
+      await check();
+      Object.assign(state, { busy: true, kind: "wipe" });
+      bus.emit("state", state);
+      Object.assign(state, { busy: false, kind: null });
+      bus.emit("state", state);
+      await start();
+      result.disabled = get("start").disabled;
+    }
+    process.stdout.write(JSON.stringify({ ...result, checks, starts }));
+    return;
+  }
+
   if (
     scenario === "chaff" ||
     scenario === "chaff-preflight" ||
@@ -379,7 +550,12 @@ async function main() {
       await button.click();
       await settle();
     }
-    if (scenario === "chaff-preflight") await click("ch-preflight-btn");
+    if (scenario === "chaff-preflight") {
+      const target = document.getElementById("ch-target");
+      target.value = "/srv/chaff";
+      await target.dispatch("input");
+      await click("ch-preflight-btn");
+    }
     if (scenario === "chaff-start") await click("ch-start");
     await settle();
     process.stdout.write(JSON.stringify({ ...snapshot(root), calls }));
@@ -401,7 +577,13 @@ async function main() {
 
   if (scenario === "sanitize" || scenario === "sanitize-start") {
     const root = await renderView("sanitize");
-    if (scenario === "sanitize-start") await click("sn-confirm-go");
+    if (scenario === "sanitize-start") {
+      const field = document.getElementById("sn-confirm-word");
+      const input = JSON.parse(process.env.DISKNOT_UI_FIXTURE || "{}").input || "";
+      field.value = input;
+      await field.dispatch("input");
+      await click("sn-confirm-go");
+    }
     process.stdout.write(JSON.stringify({ ...snapshot(root), calls }));
     return;
   }

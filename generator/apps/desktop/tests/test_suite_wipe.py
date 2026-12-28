@@ -33,11 +33,21 @@ def make_dev(**kwargs) -> inventory.DeviceInfo:
 
 def os_runner(root_source: str = "/dev/nvme0n1p2") -> FakeToolRunner:
     def respond(argv: list[str]):
+        if argv[0] == "lsblk" and "-s" in argv and root_source == "/dev/nvme0n1p2":
+            return FakeToolRunner.ok("nvme0n1p2 part\nnvme0n1 disk")
+        if argv[0] == "lsblk" and "-s" in argv and root_source == "/dev/sda1":
+            return FakeToolRunner.ok("sda1 part\nsda disk")
+        if argv[:2] == ["nvme", "id-ctrl"]:
+            return FakeToolRunner.ok("sanicap : 7\nnn : 1\ncmic : 0")
+        if argv[:2] == ["nvme", "sanitize-log"]:
+            return FakeToolRunner.ok("sprog : 65535\nsstat : 0")
         if argv and argv[0] == "findmnt" and argv[-1] in safety._CRITICAL_MOUNTS:
             return FakeToolRunner.ok(f"{root_source}\n")
         return FakeToolRunner.ok("")
 
-    return FakeToolRunner(respond)
+    from suite_fakes import ScriptedRunner
+
+    return ScriptedRunner(respond)
 
 
 def caps(raw: int = 0b111) -> SanitizeCaps:
@@ -76,7 +86,7 @@ def test_missing_sanitize_drops_those_passes():
 def test_crypto_request_falls_back_to_block_erase():
     built = plan.build_plan(
         make_dev(),
-        caps(0b001),
+        caps(0b010),
         plan="quick",
         sanitize_action="crypto-erase",
     )

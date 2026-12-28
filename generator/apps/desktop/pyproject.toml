@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "chafftafarian"
-version = "0.1.0"
+version = "0.2.0"
 description = "Disknot. Chaff generator and drive wipe in one desktop app."
 requires-python = ">=3.12"
 authors = [{ name = "CurbSoftware" }]

@@ -4,8 +4,8 @@ Runs inside the root worker (and, with a FakeToolRunner and a temp-file
 "device", in tests). Re-runs the safety gate before every pass, monitors
 sanitize via sanitize-log only (other admin commands fail while a sanitize
 is in flight), checks the control-dir cancel file between write blocks and
-poll ticks, and turns a cancel-during-sanitize into `--sanact=0` followed
-by a drain of the log.
+poll ticks. A cancellation request blocks later steps while monitoring
+the controller. The host cannot cancel an NVMe sanitize.
 """
 
 from __future__ import annotations
@@ -16,18 +16,6 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-from .ata import (
-    ATA_ACTIONS,
-    identify_command,
-    parse_hdparm_identify,
-    parse_sanitize_status,
-    sanitize_block_erase_command,
-    sanitize_crypto_scramble_command,
-    sanitize_status_command,
-    security_disable_command,
-    security_erase_command,
-    security_set_pass_command,
-)
 from .inventory import DeviceInfo, list_devices
 from .nvme import (
     NVME_ACTIONS,
@@ -39,8 +27,8 @@ from .nvme import (
     sanitize_command,
     sanitize_log_command,
 )
-from .plan import Pass
-from .safety import check_device, recheck_before_pass
+from .plan import ATA_HOLD, AVAILABLE_TOOLS, HELD_STEPS, READBACK_HOLD, Pass, verified_sequence
+from .safety import check_device, matches_identity, recheck_before_pass
 from .tools import ToolRunner
 from .writer import WipeCancelled, verify_pattern, write_pattern
 
@@ -61,15 +49,29 @@ class WipeConfig:
     unmount_planned: bool = False
     verify: bool = False
     quick: bool = False
-    size_bytes: int | None = None  # optional; else probed from lsblk
+    size_bytes: int | None = None
+    model: str | None = None
+    serial: str | None = None
     dry_run: bool = False
     dev_dir: str = "/dev"  # tests point this at a temp dir so the
     # "device" is a plain file
 
     @classmethod
     def from_dict(cls, data: dict) -> WipeConfig:
+        # The device directory is injectable only by in-process fixtures.
+        if data.get("dev_dir", "/dev") != "/dev":
+            raise ValueError("Unexpected device directory")
+        for field_name in ("allow_non_nvme", "unmount_planned", "dry_run"):
+            if type(data.get(field_name, False)) is not bool:
+                raise ValueError("Invalid worker option")
+        for field_name in ("targets", "passes"):
+            rows = data.get(field_name, [])
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError("Invalid target or step")
         return cls(
             device=str(data.get("device") or ""),
+            model=data.get("model"),
+            serial=data.get("serial"),
             passes=[dict(p) for p in (data.get("passes") or []) if isinstance(p, dict)],
             targets=[dict(t) for t in (data.get("targets") or []) if isinstance(t, dict)],
             confirmation_word=str(data.get("confirmation_word") or ""),
@@ -84,7 +86,6 @@ class WipeConfig:
                 int(data["size_bytes"]) if isinstance(data.get("size_bytes"), int) else None
             ),
             dry_run=bool(data.get("dry_run", False)),
-            dev_dir=str(data.get("dev_dir") or "/dev"),
         )
 
 
@@ -130,11 +131,29 @@ class WipeOrchestrator:
         raw = result_or_none(self.runner.run(["nvme", "id-ctrl", dev.path], timeout=30))
         return parse_sanicap_from_id_ctrl(raw or "")
 
+    def _checked_device(self, path: str, expected: dict) -> DeviceInfo:
+        fresh, error = self._resolve_device(path)
+        if fresh is None:
+            raise RuntimeError(error or f"device {path} vanished mid-wipe")
+        if not matches_identity(fresh, expected):
+            raise RuntimeError(f"device identity or capacity changed: {path}")
+        gate = recheck_before_pass(fresh, self.runner, self.cfg.allow_non_nvme)
+        if not gate.ok:
+            raise RuntimeError(f"safety re-check failed on {path}: {'; '.join(gate.hard_blockers)}")
+        return fresh
+
     # -- sanitize ----------------------------------------------------------------
 
     def _sanitize(self, dev: DeviceInfo, pass_: Pass) -> None:
-        action = pass_.action if pass_.action in NVME_ACTIONS else "block-erase"
-        self._abort_in_progress_if_needed(dev)
+        action = pass_.action or "block-erase"
+        if not dev.is_nvme or action not in NVME_ACTIONS:
+            raise RuntimeError("Unverified NVMe device or action. Review the plan again.")
+        caps = self._caps(dev)
+        if not getattr(caps, action.replace("-", "_"), False):
+            raise RuntimeError("The reviewed hardware capability is unavailable.")
+        self._require_idle_controller(dev)
+        if self._cancel_requested():
+            raise WipeCancelled("cancelled before hardware operation")
         start = self.runner.run(sanitize_command(dev.path, action), timeout=60)
         if not start.ok:
             raise RuntimeError(f"sanitize failed to start: {start.stderr.strip() or start.rc}")
@@ -142,155 +161,56 @@ class WipeOrchestrator:
         self.emit("log", text=f"sanitize started (sanact={sanact} {action})")
         time.sleep(2.0)
         deadline = time.monotonic() + SANITIZE_TIMEOUT_S
+        stop_requested = False
         while time.monotonic() < deadline:
-            if self._cancel_requested():
-                self.emit("log", text="cancel during sanitize: aborting (sanact=0)")
-                abort = self.runner.run(sanitize_command(dev.path, "abort"), timeout=60)
-                if not abort.ok:
-                    self.emit(
-                        "warning",
-                        text=(
-                            "sanitize abort command failed: the controller may "
-                            "finish anyway: " + abort.stderr.strip()
-                        ),
-                    )
-                self._drain_sanitize(dev)
-                raise WipeCancelled("cancelled during sanitize")
+            if self._cancel_requested() and not stop_requested:
+                stop_requested = True
+                self.emit(
+                    "warning",
+                    text="The controller continues independently. No later steps will run.",
+                )
             log = self.runner.run(sanitize_log_command(dev.path), timeout=30)
             entry = parse_sanitize_log(log.stdout if log.ok else "")
+            if entry.state not in ("success", "failed", "in-progress"):
+                raise RuntimeError("Controller state unknown. Hardware may still be running.")
+            if entry.state == "success":
+                # The same path may now describe a different drive. Never emit
+                # a successful terminal sample until its identity is verified.
+                self._checked_device(
+                    dev.path,
+                    {
+                        "device": dev.path,
+                        "serial": dev.serial,
+                        "model": dev.model,
+                        "size_bytes": dev.size_bytes,
+                    },
+                )
             self.emit(
                 "sanitize_progress",
                 passno=pass_.n,
                 percent=round(entry.percent, 2),
                 sstat=entry.sstat,
-                state=entry.state,
-            )
-            if entry.done:
-                if entry.state == "failed":
-                    raise RuntimeError(
-                        "sanitize completed unsuccessfully (sstat="
-                        f"0x{entry.sstat:x}): see TROUBLESHOOTING"
-                    )
-                self.emit(
-                    "log",
-                    text=(
-                        f"sanitize done: state={entry.state} media_modified={entry.media_modified}"
-                    ),
-                )
-                return
-            time.sleep(SANITIZE_POLL_S)
-        raise RuntimeError("sanitize exceeded 24h: power-cycle territory; see TROUBLESHOOTING")
-
-    def _abort_in_progress_if_needed(self, dev: DeviceInfo) -> None:
-        log = self.runner.run(sanitize_log_command(dev.path), timeout=30)
-        entry = parse_sanitize_log(log.stdout if log.ok else "")
-        if entry.state != "in-progress":
-            return
-        self.emit("log", text="sanitize already in progress: aborting (sanact=0) before start")
-        abort = self.runner.run(sanitize_command(dev.path, "abort"), timeout=60)
-        if not abort.ok:
-            self.emit(
-                "warning",
-                text=(
-                    "sanitize abort command failed: the controller may "
-                    "finish anyway: " + abort.stderr.strip()
-                ),
-            )
-        self._drain_sanitize(dev)
-
-    def _ata_sanitize(self, dev: DeviceInfo, pass_: Pass) -> None:
-        action = pass_.action if pass_.action in ATA_ACTIONS else "sata-block-erase"
-        ident_raw = result_or_none(self.runner.run(identify_command(dev.path), timeout=15))
-        caps = parse_hdparm_identify(ident_raw or "")
-        if caps.frozen:
-            raise RuntimeError("this drive is frozen: firmware erase refused; power-cycle it")
-        if action == "sata-secure-erase":
-            self._ata_secure_erase(dev, caps.security_erase_enhanced)
-            return
-        if action == "sata-crypto":
-            argv = sanitize_crypto_scramble_command(dev.path)
-        else:
-            argv = sanitize_block_erase_command(dev.path)
-        start = self.runner.run(argv, timeout=60)
-        if not start.ok:
-            raise RuntimeError(
-                f"hdparm sanitize failed to start: {start.stderr.strip() or start.rc}"
-            )
-        self.emit("log", text=f"hdparm sanitize started ({action})")
-        time.sleep(2.0)
-        deadline = time.monotonic() + SANITIZE_TIMEOUT_S
-        cancel_seen = False
-        while time.monotonic() < deadline:
-            if self._cancel_requested() and not cancel_seen:
-                cancel_seen = True
-                self.emit(
-                    "warning",
-                    text=(
-                        "ATA sanitize cannot be aborted from the host. Waiting for the controller."
-                    ),
-                )
-            status = self.runner.run(sanitize_status_command(dev.path), timeout=30)
-            entry = parse_sanitize_status((status.stdout or "") + "\n" + (status.stderr or ""))
-            percent = 100.0 if entry.state == "success" else 0.0
-            self.emit(
-                "sanitize_progress",
-                passno=pass_.n,
-                percent=percent,
                 state=entry.state,
             )
             if entry.done:
                 if entry.state != "success":
-                    raise RuntimeError(f"hdparm sanitize ended ({entry.state}): see the wipe log")
-                self.emit("log", text=f"hdparm sanitize done ({action})")
-                if cancel_seen:
-                    raise WipeCancelled("cancelled during ATA sanitize")
+                    raise RuntimeError(
+                        f"sanitize completed unsuccessfully (sstat=0x{entry.sstat:x})"
+                    )
+                if stop_requested or self._cancel_requested():
+                    raise WipeCancelled(
+                        "The controller finished. Cancellation stopped all remaining steps."
+                    )
+                self.emit("log", text="controller reports sanitize completed")
                 return
             time.sleep(SANITIZE_POLL_S)
-        raise RuntimeError("hdparm sanitize exceeded 24h: power-cycle territory")
+        raise RuntimeError("Controller status timed out. Hardware may still be running.")
 
-    def _ata_secure_erase(self, dev: DeviceInfo, enhanced: bool) -> None:
-        setp = self.runner.run(security_set_pass_command(dev.path), timeout=60)
-        if not setp.ok:
-            raise RuntimeError(f"hdparm security-set-pass failed: {setp.stderr.strip() or setp.rc}")
-        self.emit("log", text="hdparm security password set (p); starting erase")
-        erase = self.runner.run(
-            security_erase_command(dev.path, enhanced=enhanced),
-            timeout=SANITIZE_TIMEOUT_S,
-        )
-        disable = self.runner.run(security_disable_command(dev.path), timeout=60)
-        if not disable.ok:
-            self.emit(
-                "warning",
-                text=(
-                    "hdparm security-disable failed: the drive may stay locked "
-                    "with password p: " + disable.stderr.strip()
-                ),
-            )
-        if not erase.ok:
-            raise RuntimeError(f"hdparm security-erase failed: {erase.stderr.strip() or erase.rc}")
-        self.emit("log", text="hdparm security-erase done")
-        if self._cancel_requested():
-            raise WipeCancelled("cancelled during security-erase")
-
-    def _drain_sanitize(self, dev: DeviceInfo) -> None:
-        """After sanact=0, wait until the status word stops saying
-        in-progress (bounded: an aborted sanitize can leave firmware
-        opinionated; we do not hang the worker on it)."""
-        deadline = time.monotonic() + 300.0
-        while time.monotonic() < deadline:
-            log = self.runner.run(sanitize_log_command(dev.path), timeout=30)
-            entry = parse_sanitize_log(log.stdout if log.ok else "")
-            self.emit(
-                "sanitize_progress",
-                passno=0,
-                percent=round(entry.percent, 2),
-                sstat=entry.sstat,
-                state=entry.state,
-            )
-            if entry.state != "in-progress":
-                return
-            time.sleep(SANITIZE_POLL_S)
-        self.emit("warning", text="abort drain timed out after 5 minutes")
+    def _require_idle_controller(self, dev: DeviceInfo) -> None:
+        status = self.runner.run(sanitize_log_command(dev.path), timeout=30)
+        state = parse_sanitize_log(status.stdout if status.ok else "").state
+        if state not in ("success", "never"):
+            raise RuntimeError(f"Controller is not confirmed idle ({state}). No action sent.")
 
     def _emit_pass_progress(self, done: int, total: int, *, passno: int) -> None:
         self.emit(
@@ -314,11 +234,19 @@ class WipeOrchestrator:
                 {
                     "device": self.cfg.device,
                     "steps": self.cfg.passes,
+                    "model": self.cfg.model,
+                    "serial": self.cfg.serial,
                     "size_bytes": self.cfg.size_bytes,
                 }
             ]
 
-        total_steps = sum(len(t.get("steps") or t.get("passes") or []) for t in targets)
+        if not isinstance(targets, list) or any(not isinstance(t, dict) for t in targets):
+            return WipeSummary(ok=False, device="", passes_total=0, errors=["invalid targets"])
+        total_steps = sum(
+            len(steps)
+            for t in targets
+            if isinstance((steps := t.get("steps", t.get("passes"))), list)
+        )
         primary_dev = targets[0].get("device", self.cfg.device) if targets else self.cfg.device
         summary = WipeSummary(ok=False, device=primary_dev, passes_total=total_steps)
 
@@ -331,17 +259,37 @@ class WipeOrchestrator:
             summary.errors.append("confirmation mismatch: refusing")
             return summary
 
-        # Check confirmation devices
-        target_devs = [str(t.get("device", "")) for t in targets if t.get("device")]
-        if self.cfg.confirmation_devices:
-            if set(self.cfg.confirmation_devices) != set(target_devs):
-                summary.errors.append("confirmation mismatch: refusing")
-                return summary
-        elif self.cfg.confirmation_device and (
-            len(target_devs) != 1 or self.cfg.confirmation_device != target_devs[0]
+        # Never drop a missing target or silently treat duplicates as a set.
+        target_devs = [t.get("device") for t in targets]
+        confirmed = self.cfg.confirmation_devices or [self.cfg.confirmation_device]
+        if (
+            not all(isinstance(path, str) and path for path in target_devs)
+            or len(set(target_devs)) != len(target_devs)
+            or confirmed != target_devs
         ):
             summary.errors.append("confirmation mismatch: refusing")
             return summary
+
+        known = {tool["id"] for tool in AVAILABLE_TOOLS} | {"sanitize"}
+        for target in targets:
+            steps = target.get("steps", target.get("passes"))
+            if not isinstance(steps, list) or not steps or target.get("blockers"):
+                summary.errors.append("empty or blocked plan: refusing")
+                return summary
+            if any(
+                not isinstance(step, dict)
+                or not isinstance(step.get("kind"), str)
+                or step["kind"] not in known
+                or step["kind"] in HELD_STEPS
+                or step.get("supported", True) is not True
+                for step in steps
+            ):
+                summary.errors.append("unknown or unsupported step: refusing")
+                return summary
+
+            if not verified_sequence([step["kind"] for step in steps]):
+                summary.errors.append(READBACK_HOLD)
+                return summary
 
         # Validate each target device before any action
         resolved_targets: list[tuple[dict, DeviceInfo]] = []
@@ -351,17 +299,38 @@ class WipeOrchestrator:
             if dev is None:
                 summary.errors.append(err or f"device resolution failed for {dev_path}")
                 return summary
+            # Real workers require the exact reviewed hardware snapshot.
+            # In-process file fixtures may omit identity, but never override
+            # a supplied capacity or serial.
+            if (
+                (self.cfg.dev_dir == "/dev" and not matches_identity(dev, target_cfg))
+                or target_cfg.get("size_bytes") not in (None, dev.size_bytes)
+                or target_cfg.get("serial") not in (None, dev.serial)
+            ):
+                summary.errors.append(f"device identity or capacity changed: {dev_path}")
+                return summary
             verdict = check_device(
                 dev,
                 self.runner,
                 allow_non_nvme=self.cfg.allow_non_nvme,
                 unmount_planned=self.cfg.unmount_planned,
             )
-            if verdict.hard_blockers:
-                summary.errors.extend(verdict.hard_blockers)
+            if not verdict.ok:
+                summary.errors.extend(verdict.hard_blockers + verdict.soft_blockers)
                 return summary
-            for note in verdict.soft_blockers:
-                summary.warnings.append(note)
+            for step in target_cfg.get("steps", target_cfg.get("passes", [])):
+                kind, action = step["kind"], step.get("action")
+                if kind == "nvme_reset" or (kind == "sanitize" and dev.is_nvme):
+                    if not dev.is_nvme or (action is not None and action not in NVME_ACTIONS):
+                        summary.errors.append("device and reviewed method do not match")
+                        return summary
+                    caps = self._caps(dev)
+                    if not getattr(caps, (action or "block-erase").replace("-", "_"), False):
+                        summary.errors.append("The reviewed hardware capability is unavailable.")
+                        return summary
+                elif kind in ("ata_erase", "sanitize"):
+                    summary.errors.append(ATA_HOLD)
+                    return summary
             resolved_targets.append((target_cfg, dev))
 
         if self.cfg.dry_run:
@@ -386,30 +355,44 @@ class WipeOrchestrator:
                         device=dev_path,
                     )
 
+                expected = {
+                    "device": initial_dev.path,
+                    "serial": initial_dev.serial,
+                    "model": initial_dev.model,
+                    "size_bytes": initial_dev.size_bytes,
+                }
                 if self.cfg.unmount_planned and initial_dev.mounted:
-                    for part in initial_dev.partitions:
-                        for mp in part.mountpoints:
-                            if mp == "[SWAP]":
-                                continue
-                            result = self.runner.run(["umount", mp], timeout=30)
-                            self.emit(
-                                "log",
-                                text=(
-                                    f"umount {mp}: {'ok' if result.ok else result.stderr.strip()}"
-                                ),
-                            )
+                    # A previous target may have taken hours. A reused device
+                    # path or mountpoint must not authorize a different disk.
+                    mounts = sorted(set(initial_dev.mountpoints()), key=len, reverse=True)
+                    for mp in mounts:
+                        current, err = self._resolve_device(dev_path)
+                        if current is None or not matches_identity(current, expected):
+                            raise RuntimeError(err or "drive changed before unmount")
+                        verdict = check_device(
+                            current,
+                            self.runner,
+                            allow_non_nvme=self.cfg.allow_non_nvme,
+                            unmount_planned=True,
+                        )
+                        if not verdict.ok or mp not in current.mountpoints():
+                            raise RuntimeError("mounts changed before unmount. Rescan.")
+                        if self._cancel_requested():
+                            raise WipeCancelled("cancelled before unmount")
+                        result = self.runner.run(["umount", mp], timeout=30)
+                        if not result.ok:
+                            raise RuntimeError(f"unmount failed: {mp}")
+                        self.emit("log", text=f"umount {mp}: ok")
 
-                target_size = (
-                    target_cfg.get("size_bytes") or self.cfg.size_bytes or initial_dev.size_bytes
-                )
+                target_size = initial_dev.size_bytes
                 if not target_size:
                     raise RuntimeError(f"device {dev_path} reports zero size")
 
                 steps_raw = target_cfg.get("steps") or target_cfg.get("passes") or []
                 passes = [
                     Pass(
-                        n=i + 1,
-                        kind=p.get("kind", "zeros"),
+                        n=global_pass_counter + i + 1,
+                        kind=p["kind"],
                         detail=p.get("detail", ""),
                         est_s=None,
                         action=p.get("action"),
@@ -417,22 +400,15 @@ class WipeOrchestrator:
                     for i, p in enumerate(steps_raw)
                 ]
 
-                for pass_ in passes:
+                for index, pass_ in enumerate(passes):
                     global_pass_counter += 1
                     if self._cancel_requested():
                         raise WipeCancelled("cancelled between passes")
 
-                    # the between-passes gate: mountedness is hard here
-                    fresh_dev, ferr = self._resolve_device(dev_path)
-                    if fresh_dev is None:
-                        raise RuntimeError(ferr or f"device {dev_path} vanished mid-wipe")
-                    gate = recheck_before_pass(fresh_dev, self.runner, self.cfg.allow_non_nvme)
-                    if not gate.ok:
-                        raise RuntimeError(
-                            f"safety re-check failed before pass {pass_.n} on {dev_path}: "
-                            f"{'; '.join(gate.hard_blockers)}"
-                        )
-
+                    # Check again before every open, including repeated subpasses
+                    # and any retry after a refused direct I/O open.
+                    checked = partial(self._checked_device, dev_path, expected)
+                    fresh_dev = checked()
                     pass_fields = {
                         "passno": global_pass_counter,
                         "kind": pass_.kind,
@@ -443,24 +419,20 @@ class WipeOrchestrator:
                     self.emit("pass_start", **pass_fields)
 
                     if pass_.kind in ("nvme_reset", "sanitize"):
-                        if (pass_.action or "").startswith("sata-"):
-                            self._ata_sanitize(fresh_dev, pass_)
-                        else:
-                            self._sanitize(fresh_dev, pass_)
-                    elif pass_.kind == "ata_erase":
-                        self._ata_sanitize(fresh_dev, pass_)
+                        self._sanitize(fresh_dev, pass_)
                     elif pass_.kind == "shred":
                         stats = write_pattern(
                             fresh_dev.path,
                             "random",
                             total_bytes=target_size,
+                            before_open=checked,
                             on_progress=partial(
                                 self._emit_pass_progress, passno=global_pass_counter
                             ),
                             should_cancel=self._cancel_requested,
                         )
-                        if stats.enospc_at_end:
-                            summary.warnings.append("ENOSPC on the final partial block (normal)")
+                        if stats.enospc_at_end or stats.bytes_written != target_size:
+                            raise RuntimeError(f"incomplete write on {dev_path}")
                         self.emit(
                             "log",
                             text=(
@@ -473,13 +445,14 @@ class WipeOrchestrator:
                             fresh_dev.path,
                             pass_.kind,
                             total_bytes=target_size,
+                            before_open=checked,
                             on_progress=partial(
                                 self._emit_pass_progress, passno=global_pass_counter
                             ),
                             should_cancel=self._cancel_requested,
                         )
-                        if stats.enospc_at_end:
-                            summary.warnings.append("ENOSPC on the final partial block (normal)")
+                        if stats.enospc_at_end or stats.bytes_written != target_size:
+                            raise RuntimeError(f"incomplete write on {dev_path}")
                         self.emit(
                             "log",
                             text=(
@@ -488,8 +461,7 @@ class WipeOrchestrator:
                             ),
                         )
                     elif pass_.kind == "overwrite_x":
-                        opts = target_cfg.get("options")
-                        p_count = int(opts.get("passes", 3) if isinstance(opts, dict) else 3)
+                        p_count = 3
                         patterns = ["random", "ones", "zeros"]
                         for p_idx in range(p_count):
                             if self._cancel_requested():
@@ -503,27 +475,12 @@ class WipeOrchestrator:
                                 fresh_dev.path,
                                 pat,
                                 total_bytes=target_size,
+                                before_open=checked,
                                 on_progress=partial(
                                     self._emit_pass_progress, passno=global_pass_counter
                                 ),
                                 should_cancel=self._cancel_requested,
                             )
-                    elif pass_.kind == "chaff_create":
-                        from .chaff_step import create_chaff_on_device
-
-                        ok, msg = create_chaff_on_device(
-                            fresh_dev.path,
-                            self.runner,
-                            should_cancel=self._cancel_requested,
-                        )
-                        if not ok:
-                            summary.warnings.append(f"chaff_create warning on {dev_path}: {msg}")
-                        self.emit("log", text=f"chaff_create on {dev_path}: {msg}")
-                    elif pass_.kind == "chaff_delete":
-                        from .chaff_step import delete_chaff_on_device
-
-                        ok, msg = delete_chaff_on_device(fresh_dev.path, self.runner)
-                        self.emit("log", text=f"chaff_delete on {dev_path}: {msg}")
                     elif pass_.kind == "wipe_partitions":
                         if fresh_dev.mounted:
                             raise RuntimeError(
@@ -535,15 +492,13 @@ class WipeOrchestrator:
                             )
                         if self._cancel_requested():
                             raise WipeCancelled("cancelled before partition wipe")
-                        self.emit(
-                            "log", text=f"erasing partition table on {dev_path} (wipefs -a)"
-                        )
+                        self.emit("log", text=f"erasing partition table on {dev_path} (wipefs -a)")
                         wiped = self.runner.run(["wipefs", "-a", fresh_dev.path], timeout=60)
                         if not wiped.ok:
                             raise RuntimeError(
-                                f"wipefs failed on {dev_path}: "
-                                f"{wiped.stderr.strip() or wiped.rc}"
+                                f"wipefs failed on {dev_path}: {wiped.stderr.strip() or wiped.rc}"
                             )
+                        checked()
                         reread = self.runner.run(
                             ["blockdev", "--rereadpt", fresh_dev.path], timeout=30
                         )
@@ -556,12 +511,12 @@ class WipeOrchestrator:
                                 "warning",
                                 text=f"blockdev --rereadpt failed on {dev_path}: {detail}",
                             )
-                        else:
-                            self.emit("log", text=f"partition table re-read on {dev_path}")
+                            raise RuntimeError("The partition table update could not be verified.")
+                        self.emit("log", text=f"partition table re-read on {dev_path}")
                     elif pass_.kind == "verify":
                         ok, mismatches = verify_pattern(
                             fresh_dev.path,
-                            "zeros",
+                            passes[index - 1].kind,
                             total_bytes=target_size,
                             should_cancel=self._cancel_requested,
                             on_progress=partial(
@@ -570,7 +525,11 @@ class WipeOrchestrator:
                         )
                         summary.verify_ok = ok if summary.verify_ok is not False else False
                         summary.verify_mismatches.extend(mismatches[:64])
-                        res_label = "intact" if ok else "found mismatches"
+                        if not ok:
+                            raise RuntimeError(
+                                f"verification failed on {dev_path} ({len(mismatches)} blocks)"
+                            )
+                        res_label = "sample matched"
                         self.emit(
                             "log",
                             text=(

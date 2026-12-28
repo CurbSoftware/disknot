@@ -8,5 +8,11 @@ Each folder keeps the history of the repository it came from, including that fol
 
 | Folder | What it is | Former repository | License in that folder |
 | --- | --- | --- | --- |
-| `generator/` | Chaff generator | [chaff-tafarian](https://github.com/CurbSoftware/chaff-tafarian) | MIT (`LICENSE`) |
-| `wipe/` | Drive wipe | [NVMe-Wipe-and-Sanitize](https://github.com/CurbSoftware/NVMe-Wipe-and-Sanitize) | MIT (`LICENSE`) |
+| `generator/` | Chaff generator & desktop app (AppImage + Flatpak) | [chaff-tafarian](https://github.com/CurbSoftware/chaff-tafarian) | MIT (`LICENSE`) |
+| `wipe/` | Drive wipe script | [NVMe-Wipe-and-Sanitize](https://github.com/CurbSoftware/NVMe-Wipe-and-Sanitize) | MIT (`LICENSE`) |
+
+## Packaging
+
+- AppImage: `cd generator && ./package.sh` (produces `generator/packaging/disknot-<version>-x86_64.AppImage`)
+- Flatpak: `cd generator && ./package-flatpak.sh` (produces `generator/packaging/disknot-<version>-x86_64.flatpak`, app ID `com.curbsoftware.Disknot`)
+- Both + GitHub release: `./scripts/publish.sh`

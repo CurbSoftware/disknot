@@ -1,0 +1,40 @@
+id: com.curbsoftware.Disknot
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: disknot
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=host
+  - --talk-name=org.freedesktop.Flatpak
+
+modules:
+  - name: disknot
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/lib/disknot /app/bin /app/share/applications /app/share/metainfo
+      - mkdir -p /app/share/icons/hicolor/512x512/apps /app/share/icons/hicolor/scalable/apps
+      - cp -a bundle/. /app/lib/disknot/
+      - chmod +x /app/lib/disknot/chafftafarian
+      - install -Dm755 disknot-flatpak.sh /app/bin/disknot
+      - install -Dm644 com.curbsoftware.Disknot.desktop /app/share/applications/com.curbsoftware.Disknot.desktop
+      - install -Dm644 com.curbsoftware.Disknot.metainfo.xml /app/share/metainfo/com.curbsoftware.Disknot.metainfo.xml
+      - install -Dm644 icon-512.png /app/share/icons/hicolor/512x512/apps/com.curbsoftware.Disknot.png
+      - install -Dm644 icon.svg /app/share/icons/hicolor/scalable/apps/com.curbsoftware.Disknot.svg
+    sources:
+      - type: dir
+        path: stage
+      - type: file
+        path: disknot-flatpak.sh
+      - type: file
+        path: com.curbsoftware.Disknot.desktop
+      - type: file
+        path: com.curbsoftware.Disknot.metainfo.xml
+      - type: file
+        path: icon-512.png
+      - type: file
+        path: icon.svg

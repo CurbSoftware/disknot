@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -20,8 +20,8 @@ from PySide6.QtWidgets import QApplication
 from . import APP_NAME
 from .api import Api
 
-WINDOW_TITLE = "Chafftafarian"
-MIN_SIZE = (1440, 900)
+WINDOW_TITLE = "Disknot"
+MIN_SIZE = (980, 640)
 
 
 def resolve_frontend() -> Path | None:
@@ -48,6 +48,8 @@ class Window(QWebEngineView):
     def __init__(self, frontend: Path | None):
         super().__init__()
         self.setMinimumSize(*MIN_SIZE)
+        area = self.screen().availableGeometry()
+        self.resize(min(1440, area.width()), min(900, max(640, area.height() - 64)))
         self.setWindowTitle(WINDOW_TITLE)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         page = self.page()
@@ -55,7 +57,7 @@ class Window(QWebEngineView):
             QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True
         )
         page.settings().setAttribute(
-            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False
         )
         self.api = Api(self)
         self._channel = QWebChannel(self)
@@ -80,6 +82,16 @@ class Window(QWebEngineView):
                 file=sys.stderr,
             )
         self.load(QUrl.fromLocalFile(str(frontend)))
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.api._wipe_busy():
+            event.ignore()
+            self.api.lineReady.emit(
+                "wipe.log",
+                "Wait for the worker before closing or disconnecting drives.",
+            )
+            return
+        super().closeEvent(event)
 
     def _show_missing_frontend(self) -> None:
         self.setHtml(

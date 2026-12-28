@@ -22,7 +22,7 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, Signal
 
-from chaff_generator.core.engine import ChaffEngine
+from chaff_generator.core.engine import ChaffEngine, GenerationReview
 from chaff_generator.core.errors import ChaffError
 from chaff_generator.core.events import (
     FILE_EVENT_MIN_BYTES,
@@ -60,9 +60,15 @@ class ChaffWorker(QObject):
     finished_run = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, config: GenerationConfig, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        config: GenerationConfig,
+        parent: QObject | None = None,
+        *,
+        review: GenerationReview | None = None,
+    ) -> None:
         super().__init__(parent)
-        self._engine = ChaffEngine(config, event_callback=self._on_event)
+        self._engine = ChaffEngine(config, event_callback=self._on_event, review=review)
 
     # -- control (thread-safe: flags on the engine) --------------------------
 

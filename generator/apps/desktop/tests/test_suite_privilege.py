@@ -11,14 +11,16 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from chafftafarian import __version__
 from chafftafarian.worker_spawn import (
     new_control_dir,
+    probe_argv,
     real_appimage_path,
     relaunch_argv,
     worker_argv,
 )
 
-APPIMAGE_NAME = "disknot-0.1.0-x86_64.AppImage"
+APPIMAGE_NAME = f"disknot-{__version__}-x86_64.AppImage"
 
 
 def _pkexec() -> str:
@@ -114,6 +116,109 @@ def test_worker_argv_sets_extract_and_run_inside_an_appimage(tmp_path, monkeypat
     assert argv[0] == "pkexec"
     assert "APPIMAGE_EXTRACT_AND_RUN=1" in argv
     assert "--wipe-worker" in argv
+
+
+def test_relaunch_argv_forwards_display_env(tmp_path):
+    image = tmp_path / APPIMAGE_NAME
+    image.write_bytes(b"fake")
+    argv = relaunch_argv(
+        {
+            "APPIMAGE": str(image),
+            "OWD": str(tmp_path),
+            "DISPLAY": ":0",
+            "XAUTHORITY": "/home/test/.Xauthority",
+            "WAYLAND_DISPLAY": "wayland-0",
+        }
+    )
+    script = argv[-1]
+    assert "DISPLAY=:0" in script
+    assert "XAUTHORITY=/home/test/.Xauthority" in script
+    assert "WAYLAND_DISPLAY=wayland-0" in script
+
+
+def test_worker_argv_uses_real_appimage_outside_mount(tmp_path, monkeypatch):
+    image = tmp_path / APPIMAGE_NAME
+    image.write_bytes(b"fake")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", "/tmp/.mount_Disknot/usr/bin/chafftafarian")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    env = {"APPIMAGE": str(image), "OWD": str(tmp_path)}
+    argv = worker_argv(tmp_path / "wipe.json", env=env)
+    assert argv[0] == "pkexec"
+    assert "APPIMAGE_EXTRACT_AND_RUN=1" in argv
+    assert str(image.resolve()) in argv
+    assert "/.mount_" not in " ".join(argv)
+
+
+def test_worker_argv_omits_pkexec_when_already_root(tmp_path, monkeypatch):
+    monkeypatch.delenv("APPIMAGE", raising=False)
+    monkeypatch.delenv("ARGV0", raising=False)
+    monkeypatch.delenv("FLATPAK_ID", raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    argv = worker_argv(tmp_path / "wipe.json")
+    assert argv[0] != "pkexec"
+    assert "--wipe-worker" in argv
+
+
+def test_worker_and_probe_argv_inside_flatpak(tmp_path, monkeypatch):
+    monkeypatch.setattr("chafftafarian.worker_spawn.in_flatpak", lambda env=None: True)
+    monkeypatch.setattr(
+        "chafftafarian.worker_spawn.flatpak_host_app_path",
+        lambda info_path=None: "/var/lib/flatpak/app/com.curbsoftware.Disknot/current/active/files",
+    )
+    w_argv = worker_argv(tmp_path / "wipe.json", env={"FLATPAK_ID": "com.curbsoftware.Disknot"})
+    assert w_argv[:4] == [
+        "flatpak-spawn",
+        "--host",
+        "pkexec",
+        "/var/lib/flatpak/app/com.curbsoftware.Disknot/current/active/files/lib/disknot/chafftafarian",
+    ]
+    assert "--wipe-worker" in w_argv
+    p_argv = probe_argv(env={"FLATPAK_ID": "com.curbsoftware.Disknot"})
+    assert p_argv == [
+        "flatpak-spawn",
+        "--host",
+        "pkexec",
+        "/var/lib/flatpak/app/com.curbsoftware.Disknot/current/active/files/lib/disknot/chafftafarian",
+        "--probe-devices",
+    ]
+
+
+def test_new_control_dir_inside_flatpak_uses_state_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr("chafftafarian.worker_spawn.in_flatpak", lambda env=None: True)
+    path = new_control_dir(env={"FLATPAK_ID": "com.curbsoftware.Disknot"})
+    try:
+        expected = tmp_path / ".local" / "state" / "chafftafarian" / "control"
+        assert str(path).startswith(str(expected))
+        assert (path.stat().st_mode & 0o777) == 0o700
+    finally:
+        path.rmdir()
+
+
+def test_subprocess_runner_wraps_host_tools_in_flatpak(monkeypatch):
+    import subprocess
+
+    from chafftafarian.wipe.tools import SubprocessToolRunner
+
+    seen = []
+
+    class FakeProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr("chafftafarian.wipe.tools.in_flatpak", lambda env=None: True)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = SubprocessToolRunner().run(["lsblk", "-Jb"])
+    assert res.ok
+    assert seen == [["flatpak-spawn", "--host", "lsblk", "-Jb"]]
+    SubprocessToolRunner().run(["echo", "hi"])
+    assert seen[-1] == ["echo", "hi"]
 
 
 def test_control_dir_is_private():

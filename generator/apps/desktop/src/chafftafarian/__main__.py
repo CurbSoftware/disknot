@@ -207,9 +207,7 @@ def _shoot(
 
 
 def _selftest_wipe_plan() -> int:
-    """Packaging smoke: the frozen app must be able to build the paranoid
-    plan (proves the wipe package and chaff-free imports survived freezing
-   : PyInstaller's favorite failure). No devices, no root."""
+    """Check the bundled plan and decoder using fixtures, without devices or root."""
     from .wipe.inventory import DeviceInfo
     from .wipe.nvme import parse_sanicap, parse_sanitize_log, sanitize_command
     from .wipe.plan import build_plan
@@ -223,7 +221,7 @@ def _selftest_wipe_plan() -> int:
         serial="ST",
         transport="nvme",
     )
-    caps = parse_sanicap(0b001)
+    caps = parse_sanicap(0b010)
     paranoid = build_plan(dev, caps)
     quick = build_plan(dev, caps, quick=True, verify=True)
     standard = build_plan(dev, caps, plan="standard")
@@ -237,7 +235,7 @@ def _selftest_wipe_plan() -> int:
     if [p.kind for p in standard.passes] != ["sanitize", "zeros", "ones"]:
         print("SELFTEST FAIL: standard passes", file=sys.stderr)
         return 1
-    crypto = build_plan(dev, parse_sanicap(0b010), plan="quick", sanitize_action="crypto-erase")
+    crypto = build_plan(dev, parse_sanicap(0b001), plan="quick", sanitize_action="crypto-erase")
     if not crypto.passes or crypto.passes[0].action != "crypto-erase":
         print("SELFTEST FAIL: crypto-erase action", file=sys.stderr)
         return 1
@@ -299,11 +297,19 @@ def main(argv: list[str] | None = None) -> int:
         "--wipe-worker", action="store_true", help=argparse.SUPPRESS
     )  # internal: pkexec entry
     parser.add_argument(
+        "--probe-devices", action="store_true", help=argparse.SUPPRESS
+    )  # internal: read-only root probe
+    parser.add_argument(
         "--config", type=Path, default=None, help=argparse.SUPPRESS
     )  # worker config path
     args = parser.parse_args(argv)
 
-    # Privileged headless worker: dispatched before ANY Qt import.
+    # Privileged headless worker / probe: dispatched before ANY Qt import.
+    if args.probe_devices:
+        from .wipe.probe import main as probe_main
+
+        return probe_main()
+
     if args.wipe_worker:
         if args.config is None:
             print("--wipe-worker requires --config", file=sys.stderr)

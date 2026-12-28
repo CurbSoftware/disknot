@@ -20,6 +20,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -86,6 +87,35 @@ _BUILDER_BY_KIND: dict[str, DocumentBuilder] = {
 }
 
 
+@dataclass(frozen=True)
+class GenerationReview:
+    """Limits from a desktop preview. CLI jobs retain their own storage policy."""
+
+    directory: tuple[Path, int, int]
+    requested_bytes: int
+
+    @staticmethod
+    def identify(path: Path) -> tuple[Path, int, int]:
+        try:
+            resolved = path.resolve(strict=True)
+            stat = resolved.stat()
+        except FileNotFoundError as exc:
+            raise ChaffError(f"Target directory does not exist: {path}") from exc
+        except (OSError, RuntimeError) as exc:
+            raise ChaffError("Cannot identify the selected directory.") from exc
+        return resolved, stat.st_dev, stat.st_ino
+
+    def check_directory(self, path: Path) -> None:
+        if self.identify(path) != self.directory:
+            raise ChaffError(
+                "The selected directory changed. Check the folder and run Preflight again."
+            )
+
+
+class _PreviewLimitReached(ChaffError):
+    """An approximate renderer could not fit the final payload gap."""
+
+
 class ChaffEngine:
     """GUI-free generation engine; one instance performs one run."""
 
@@ -94,8 +124,11 @@ class ChaffEngine:
         config: GenerationConfig,
         bank: ChaffBank | None = None,
         event_callback: EventCallback | None = None,
+        *,
+        review: GenerationReview | None = None,
     ) -> None:
         self._config = config
+        self._review = review
         self._bank = bank if bank is not None else load_default_pack()
         self._emit_cb = event_callback
         self._lock = threading.Lock()
@@ -140,7 +173,7 @@ class ChaffEngine:
     # ---------------------------------------------------------------- preflight
 
     def preflight(self) -> PreflightSummary:
-        """Validate the target and plan without writing anything."""
+        """Test writability with a temporary file and estimate space before generation."""
         warnings: list[str] = []
         target = self._config.target
         check_writable_dir(target.path)
@@ -216,6 +249,8 @@ class ChaffEngine:
             )
         capabilities = {fmt: self._registry.get(fmt).capabilities for fmt in pool}
 
+        if self._review:
+            self._review.check_directory(target.path)
         check_writable_dir(target.path)
         monitor = FreeSpaceMonitor(target.path, reserve_bytes=target.reserve)
         free_at_start = monitor.check()
@@ -229,6 +264,8 @@ class ChaffEngine:
                 "Free space dropped below the requested volume before writing", warnings
             )
 
+        if self._review:
+            self._review.check_directory(target.path)
         run_root = self._make_run_root(target.path)
         self._run_id = run_root.name
         created_at = _run_timestamp()
@@ -242,7 +279,8 @@ class ChaffEngine:
             # The run marker is real overhead: re-aim the fill target now
             # that it exists, so the first draw does not clamp to a size
             # that no longer fits above the reserve.
-            requested = self._fill_target(monitor)
+            after_marker = self._fill_target(monitor)
+            requested = min(requested, after_marker) if self._review else after_marker
         estimated = estimate_file_count(requested, pool)
         self._world = build_world(
             self._config.seed, self._config, self._bank, estimated_files=estimated
@@ -303,8 +341,16 @@ class ChaffEngine:
                     "finalizer size); the run falls short of the exact target"
                 )
                 break
+            if self._review:
+                self._review.check_directory(target.path)
             try:
-                record, written = self._render_file(run_root, planned, monitor)
+                if self._review:
+                    record, written = self._render_file(run_root, planned, monitor, remaining)
+                else:
+                    record, written = self._render_file(run_root, planned, monitor)
+            except _PreviewLimitReached as exc:
+                warnings.append(str(exc))
+                break
             except InsufficientSpaceError as exc:
                 if target.mode is TargetMode.EXACT:
                     error = f"Ran out of free space (respecting the reserve): {exc}"
@@ -346,6 +392,9 @@ class ChaffEngine:
                 # Monitor truth wins (spec section 58): foreign writers and
                 # our own output both count against what remains.
                 remaining = monitor.available_for_chaff()
+                if self._review:
+                    # Newly freed space must never extend the reviewed run.
+                    remaining = min(remaining, max(0, requested - bytes_written))
             else:
                 remaining = max(0, remaining - written)
             self._emit(
@@ -362,6 +411,8 @@ class ChaffEngine:
         if index_overflow:
             error = f"File ceiling of {MAX_FILES_PER_RUN} reached before the target volume"
 
+        if self._review:
+            self._review.check_directory(target.path)
         free_after = monitor.check()
         if self._cancel_requested.is_set():
             status = RunStatus.CANCELLED
@@ -418,10 +469,13 @@ class ChaffEngine:
             return target.amount or 0
         available = monitor.available_for_chaff()
         if target.mode is TargetMode.PERCENT_FREE:
-            return int(available * float(target.percent or 0) / 100)
-        # Aim shy of the full availability: the run's own marker/journal
-        # grow while writing, and the reserve must never be crossed.
-        return max(0, available - _FILL_HEADROOM_BYTES)
+            requested = int(available * float(target.percent or 0) / 100)
+        else:
+            # Leave room for the marker and journal above the reserve.
+            requested = max(0, available - _FILL_HEADROOM_BYTES)
+        if self._review:
+            return min(requested, self._review.requested_bytes)
+        return requested
 
     def _resolve_pool(self, warnings: list[str]) -> dict[str, int]:
         """Effective format pool with renderer availability probed."""
@@ -445,7 +499,11 @@ class ChaffEngine:
         return pool
 
     def _render_file(
-        self, run_root: Path, planned: PlannedFile, monitor: FreeSpaceMonitor
+        self,
+        run_root: Path,
+        planned: PlannedFile,
+        monitor: FreeSpaceMonitor,
+        remaining: int | None = None,
     ) -> tuple[FileRecord, int]:
         """Render one planned file; returns its manifest record and size."""
         if monitor.would_violate_reserve(planned.desired_size):
@@ -479,6 +537,15 @@ class ChaffEngine:
         renderer = self._registry.get(planned.renderer_id)
         self._maybe_file_started(planned)
         result = renderer.render(document, partial_path, context)
+        if self._review:
+            self._review.check_directory(self._config.target.path)
+        if remaining is not None and result.size > remaining:
+            # Some document formats have an approximate minimum output size.
+            # Leave them out instead of committing a file larger than the gap.
+            partial_path.unlink()
+            raise _PreviewLimitReached(
+                "The next file would exceed the reviewed size. Stopping early."
+            )
         digest = result.sha256 if result.sha256 else hash_file(partial_path)
         atomic_replace(partial_path, final_path)
         record = FileRecord(

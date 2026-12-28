@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Disknot wipe script
-# Version: 2.1.0
+# Version: 2.2.0
 #
 # WARNING: This script will PERMANENTLY DESTROY all data on the specified drive!
 #
@@ -56,6 +56,50 @@ print_pass() {
     echo -e "=============================================${NC}\n"
 }
 
+# Helper to verify the target drive is not hosting the running OS or active swap
+refuse_if_system_disk() {
+    local drive=$1
+    local target_kname
+    target_kname=$(lsblk -d -n -o KNAME "$drive" 2>/dev/null | head -n1 | tr -d '[:space:]')
+    if [[ -z "$target_kname" ]]; then
+        print_error "Could not determine kernel name for '$drive'. Refusing to wipe."
+        exit 1
+    fi
+
+    local mp source disk
+    local critical_mounts=(/ /usr /boot /boot/efi /etc /var)
+    for mp in "${critical_mounts[@]}"; do
+        while IFS= read -r source; do
+            source="${source%%\[*}"
+            [[ "$source" == /dev/* ]] || continue
+            while IFS= read -r disk; do
+                if [[ "$disk" == "$target_kname" ]]; then
+                    print_error "Refusing to wipe '$drive': it hosts critical mount '$mp'."
+                    exit 1
+                fi
+            done < <(lsblk -s -n -l -o KNAME,TYPE "$source" 2>/dev/null | awk '$2 == "disk" {print $1}')
+        done < <(findmnt -n -o SOURCE "$mp" 2>/dev/null || true)
+    done
+
+    if [[ -r /proc/swaps ]]; then
+        local swap_src swap_type mount_src
+        while read -r swap_src swap_type _ _ _; do
+            [[ "$swap_src" == "Filename" || -z "$swap_src" ]] && continue
+            if [[ "$swap_type" == "file" ]]; then
+                mount_src=$(findmnt -n -o SOURCE -T "$swap_src" 2>/dev/null | head -n1)
+                swap_src="${mount_src%%\[*}"
+            fi
+            [[ "$swap_src" == /dev/* ]] || continue
+            while IFS= read -r disk; do
+                if [[ "$disk" == "$target_kname" ]]; then
+                    print_error "Refusing to wipe '$drive': it backs active swap."
+                    exit 1
+                fi
+            done < <(lsblk -s -n -l -o KNAME,TYPE "$swap_src" 2>/dev/null | awk '$2 == "disk" {print $1}')
+        done < /proc/swaps
+    fi
+}
+
 # Function to monitor the progress of an NVMe sanitize operation
 monitor_sanitize() {
     local drive=$1
@@ -66,39 +110,64 @@ monitor_sanitize() {
 
         # Get sanitize status log
         local status_output
-        status_output=$(sudo nvme sanitize-log "$drive" 2>&1)
-
-        # Check for various states indicating progress or completion
-        if [[ $status_output == *"Sanitize In Progress"* ]]; then
-            echo -n "."
-            continue
+        if ! status_output=$(nvme sanitize-log "$drive" 2>&1); then
+            print_error "Failed to read nvme sanitize-log for $drive:"
+            echo "$status_output" >&2
+            return 1
         fi
 
-        local progress
-        progress=$(echo "$status_output" | grep -oP 'sprog\s+:\s*\K\d+' || echo "0")
-        local status
-        status=$(echo "$status_output" | grep -oP 'sstat\s+:\s*\K0x[0-9a-fA-F]+' || echo "")
+        local progress raw_status sstat_val state
+        progress=$(echo "$status_output" | grep -iE '^\s*(sprog|sanitize progress(\s*\(sprog\))?)\s*:' | head -n1 | grep -oE '[0-9]+\s*$' | tr -d '[:space:]' || true)
+        raw_status=$(echo "$status_output" | grep -iE '^\s*(sstat|sanitize status(\s*\(sstat\))?)\s*:' | head -n1 | grep -oE '(0x)?[0-9a-fA-F]+\s*$' | tr -d '[:space:]' || true)
 
-        # Check if completed successfully. Progress is 65535 (100%) on completion.
-        # Status 0x101 means "Sanitize operation completed successfully".
-        if [[ "$progress" == "65535" ]] || [[ "$status" == "0x101" ]]; then
-            echo # Newline after progress dots
-            print_success "Sanitize completed!"
-            echo "$status_output" | grep -E "sprog|sstat" || true
-            break
+        if [[ -z "$raw_status" ]]; then
+            print_error "Could not parse SSTAT from nvme sanitize-log output."
+            echo "$status_output" >&2
+            return 1
         fi
 
-        # Calculate percentage for display
-        if [[ "$progress" =~ ^[0-9]+$ ]] && [[ "$progress" -gt 0 ]]; then
-            local percent=$(( (progress * 100) / 65535 ))
-            printf "\rProgress: %d%% " "$percent"
+        if [[ "$raw_status" == 0x* || "$raw_status" == 0X* ]]; then
+            sstat_val=$(( raw_status ))
+        else
+            sstat_val=$(( 16#$raw_status ))
         fi
+        state=$(( sstat_val & 7 ))
+
+        # NVMe sanitize SSTAT bits [2:0]: 0=never, 1=success, 2=in-progress, 3=failed, 4=success (no-dealloc)
+        case "$state" in
+            1|4)
+                echo
+                print_success "Sanitize completed! (sstat=$raw_status)"
+                echo "$status_output" | grep -iE "sprog|sstat" || true
+                return 0
+                ;;
+            2)
+                if [[ "$progress" =~ ^[0-9]+$ ]] && [[ "$progress" -gt 0 ]]; then
+                    local percent=$(( (progress * 100) / 65536 ))
+                    printf "\rProgress: %d%% " "$percent"
+                else
+                    echo -n "."
+                fi
+                ;;
+            3)
+                echo
+                print_error "Sanitize failed (sstat=$raw_status)!"
+                echo "$status_output" | grep -iE "sprog|sstat" || true
+                return 1
+                ;;
+            *)
+                echo
+                print_error "Unexpected sanitize state $state (sstat=$raw_status)!"
+                echo "$status_output" | grep -iE "sprog|sstat" || true
+                return 1
+                ;;
+        esac
     done
 }
 
 # --- Main Script Logic ---
 main() {
-    echo "NVMe Secure Wipe Script v2.1.0"
+    echo "NVMe Secure Wipe Script v2.2.0"
     echo "Paranoid multi-pass drive sanitization tool"
     echo
 
@@ -128,17 +197,21 @@ main() {
         exit 1
     fi
 
+    refuse_if_system_disk "$DRIVE"
+
     # Check for Sanitize support BEFORE asking for confirmation
     print_status "Checking if drive supports the NVMe Sanitize command..."
-    local sanicap
-    sanicap=$(sudo nvme id-ctrl "$DRIVE" | grep -oP 'sanicap\s+:\s*\K\d+' || echo "0")
-    
+    local raw_sanicap sanicap_val
+    raw_sanicap=$(nvme id-ctrl "$DRIVE" 2>/dev/null | grep -iE '^\s*sanicap\s*:' | head -n1 | grep -oE '(0x[0-9a-fA-F]+|[0-9]+)\s*$' | tr -d '[:space:]' || echo "0")
+    sanicap_val=$(( ${raw_sanicap:-0} ))
+
+    # NVMe SANICAP bit 1 (0x2) = Block Erase Sanitize Operation Supported
     SANITIZE_SUPPORTED=0
-    if [ "$sanicap" -ne 0 ]; then
-        print_success "Drive supports NVMe Sanitize."
+    if (( (sanicap_val & 2) != 0 )); then
+        print_success "Drive supports NVMe Sanitize Block Erase (sanicap=$raw_sanicap)."
         SANITIZE_SUPPORTED=1
     else
-        print_warning "Drive does not support NVMe Sanitize (sanicap=0)."
+        print_warning "Drive does not support NVMe Sanitize Block Erase (sanicap=$raw_sanicap)."
         print_warning "Hardware erase passes will be skipped."
     fi
 

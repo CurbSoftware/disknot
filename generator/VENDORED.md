@@ -34,8 +34,7 @@ privilege escalation (major-plan.md §9.5, §9.6). Device operations live exclus
 
 The sanitization behavior is re-implemented in Python (`src/chafftafarian/wipe/`) from
 `disknot-wiper-and-sanitizer/secure_wipe.sh` v2.1.0 (MIT): the 6-pass paranoid wipe,
-sanicap probing, sanitize progress via `sanitize-log` (sprog/sstat), and the abort
-path. The bash script itself is not shipped; its safety gaps (silent umount, no
+sanicap probing and status monitoring. The desktop worker defers cancellation while the controller is active. The bash script itself is not shipped; its safety gaps (silent umount, no
 OS-disk refusal, no verification) are fixed rather than inherited. See docs/SPEC.md.
 
 ## Control Room patterns

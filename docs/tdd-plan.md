@@ -190,12 +190,12 @@ Version `0.1.0` in `generator/apps/desktop/pyproject.toml` and `chafftafarian.__
 | --- | --- | --- |
 | `packaging/appimage.sh` | `APPIMAGE_FILE="disknot-${APP_VERSION}-x86_64.AppImage"` | `test_appimage_script_uses_the_versioned_name` |
 | `package.sh` | `disknot-<version>-x86_64.AppImage` | `test_package_script_points_at_the_versioned_name` |
-| `scripts/publish.sh` | copy to `disknot-${version}-x86_64.AppImage` | `test_publish_script_copies_the_versioned_name` |
+| `scripts/publish.sh` | Verify both sizes and SHA-256 digests before replacing local files | `test_matching_release_only_refreshes_verified_files` |
 | CI and release workflows | `packaging/disknot-*-x86_64.AppImage` | `test_release_workflow_globs_the_versioned_name` |
 | Python version and the joined filename | `disknot-0.1.0-x86_64.AppImage` | `test_version_is_0_1_0` |
 | Packaging does not assign the old bare names | no `disknot-x86_64.AppImage` or `chafftafarian-x86_64.AppImage` as `APPIMAGE_FILE` | `test_unversioned_name_is_not_what_packaging_writes` |
 
-On a machine that has `/home/user/projects/published/disknot`, `test_published_folder_has_the_versioned_appimage` checks that the only AppImage file in that folder is `disknot-0.1.0-x86_64.AppImage`. The test reads the name. It does not read the binary into git.
+The release tests use a temporary checkout, inert binaries and a simulated release service. They verify that a failed build, missing receipt, duplicate asset or digest mismatch leaves prior files in place. They also check rollback if the second replacement fails. No release account, published directory or hardware is needed.
 
 ## Failure paths
 

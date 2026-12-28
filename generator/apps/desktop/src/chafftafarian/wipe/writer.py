@@ -57,13 +57,14 @@ def write_pattern(
     on_progress: Callable[[int, int], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     sync_every_blocks: int = 512,
+    before_open: Callable[[], object] | None = None,
 ) -> WriteStats:
     """Write `pattern` over [0, total_bytes) of `path` in 1 MiB blocks.
 
     Tries O_DIRECT with an mmap'd, page-aligned buffer (kernel/FS may
     refuse with EINVAL (zfs, some partitions), so we fall back to
-    buffered writes with periodic fdatasync). The final ENOSPC when the
-    device ends mid-block is normal and reported, not raised.
+    buffered writes with periodic fdatasync). A short write, late ENOSPC,
+    or a failed sync must never be reported as completion.
     """
     if pattern not in _PATTERNS:
         raise ValueError(f"unknown pattern {pattern!r}")
@@ -71,15 +72,27 @@ def write_pattern(
     def _cancelled() -> bool:
         return bool(should_cancel and should_cancel())
 
+    if total_bytes <= 0 or sync_every_blocks <= 0:
+        raise ValueError("capacity and sync interval must be positive")
     written = 0
     blocks = 0
-    enospc = False
 
-    for direct in (True, False):
+    for direct in (True, False) if total_bytes % 4096 == 0 else (False,):
         flags = os.O_WRONLY
         if direct:
             flags |= getattr(os, "O_DIRECT", 0)
-        fd = os.open(path, flags)
+        if before_open is not None:
+            before_open()
+        if _cancelled():
+            raise WipeCancelled("cancelled before opening target")
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if direct and exc.errno in (errno.EINVAL, errno.ENOTTY):
+                continue
+            raise
+        buf: mmap.mmap | None = None
+        view: memoryview | None = None
         try:
             if direct:
                 buf = _make_block_direct(pattern)
@@ -92,43 +105,41 @@ def write_pattern(
                 n = min(BLOCK_SIZE, total_bytes - written)
                 if pattern == "random":
                     rnd = os.urandom(n)
-                    if direct:
+                    if direct and buf is not None:
                         buf.seek(0)
                         buf.write(rnd)
                     else:
                         block = rnd
-                try:
-                    if direct:
-                        os.write(fd, view[:n])
-                    else:
-                        os.write(fd, block[:n])
-                except OSError as exc:
-                    if (
-                        exc.errno == errno.ENOSPC
-                        and written > 0
-                        and total_bytes - written < BLOCK_SIZE
-                    ):
-                        enospc = True
-                        break  # the final partial block cannot fit: normal
-                    raise
-                written += n
+                if direct and view is not None:
+                    with view[:n] as slice_view:
+                        try:
+                            count = os.write(fd, slice_view)
+                        except OSError as exc:
+                            if written == 0 and exc.errno in (errno.EINVAL, errno.ENOTTY):
+                                # Kernel refused O_DIRECT alignment on the first write; retry.
+                                direct = False
+                                break
+                            raise
+                else:
+                    count = os.write(fd, block[:n])
+                if count != n:
+                    raise OSError(f"short write at {written}: {count} of {n} bytes")
+                written += count
                 blocks += 1
                 if not direct and blocks % sync_every_blocks == 0:
                     os.fdatasync(fd)
                 if on_progress and (blocks % 16 == 0 or written >= total_bytes):
                     on_progress(written, total_bytes)
-            os.fsync(fd)
-            return WriteStats(
-                bytes_written=written, blocks=blocks, used_direct=direct, enospc_at_end=enospc
-            )
-        except OSError as exc:
-            if direct and exc.errno in (errno.EINVAL, errno.ENOTTY):
-                # kernel refused O_DIRECT on this open or write: retry
-                # buffered from the top
-                written, blocks, enospc = 0, 0, False
-                continue
-            raise
+            else:
+                os.fsync(fd)
+                return WriteStats(
+                    bytes_written=written, blocks=blocks, used_direct=direct, enospc_at_end=False
+                )
         finally:
+            if view is not None:
+                view.release()
+            if buf is not None:
+                buf.close()
             os.close(fd)
     raise OSError("unreachable: both direct and buffered writes failed to start")
 
@@ -153,8 +164,10 @@ def verify_pattern(
 ) -> tuple[bool, list[dict]]:
     """Sampled read-back: first, middle, and last blocks plus `sample_count`
     deterministic random blocks must all equal the pattern. Returns
-    (all_match, mismatches) where mismatches carry offset/expected/actual
-    prefixes."""
+    (all_match, mismatches) with offsets only. Never disclose sector contents."""
+    if total_bytes <= 0 or block_size <= 0 or sample_count < 0:
+        raise ValueError("Invalid verification range.")
+    block_size = min(total_bytes, block_size)
     if pattern not in _PATTERNS:
         raise ValueError(f"unknown pattern {pattern!r}")
     byte = _PATTERNS[pattern]
@@ -174,7 +187,7 @@ def verify_pattern(
         {
             0,
             (max_offset // 2 // block_size) * block_size,
-            (max_offset // block_size) * block_size,
+            max_offset,  # include the final byte even on an unaligned capacity
             *randoms,
         }
     )
@@ -191,7 +204,6 @@ def verify_pattern(
                         {
                             "offset": off,
                             "expected": "random",
-                            "actual_prefix": data[:16].hex(),
                         }
                     )
             else:
@@ -200,7 +212,6 @@ def verify_pattern(
                         {
                             "offset": off,
                             "expected": pattern,
-                            "actual_prefix": data[:16].hex(),
                         }
                     )
             if on_progress:

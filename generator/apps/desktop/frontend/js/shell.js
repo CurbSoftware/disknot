@@ -34,6 +34,7 @@ export const state = {
   coreReady: false,    // core resolved (always true today; grows with probes)
   coreVersion: null,
   busy: false,
+  awaitingWipe: false,
   kind: null,          // 'chaff' | 'wipe' | null
   started: null,
   lastProbe: null,     // last device/tool probe report
@@ -41,6 +42,8 @@ export const state = {
   toolsMissing: [],
   bootstrap: null,
   root: false,
+  inFlatpak: false,
+  privilegedProbe: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -112,6 +115,8 @@ function applyBootstrap(b) {
   const disk = b.disk && b.disk.target;
   if (disk && typeof disk.free_gb === 'number') state.targetFreeGb = disk.free_gb;
   state.root = !!b.root;
+  state.inFlatpak = !!b.in_flatpak;
+  state.privilegedProbe = !!b.privileged_probe;
 }
 
 function renderPrivilege(api) {
@@ -123,13 +128,21 @@ function renderPrivilege(api) {
     return;
   }
   el.hidden = false;
+  const restartBtn = state.inFlatpak
+    ? ''
+    : '<button type="button" class="btn ghost" id="priv-restart">Restart with privileges</button>';
+  const probeLabel = state.privilegedProbe ? 'Refresh hardware scan' : 'Authorize hardware scan';
   el.innerHTML =
-    '<p>Wipe and sanitize need root. Disk listing still runs.</p>' +
-    '<button type="button" class="btn ghost" id="priv-restart">Restart with privileges</button>' +
-    '<p class="priv-err" id="priv-err" hidden></p>';
-    const button = document.getElementById('priv-restart');
+    '<p>Wipe and sanitize need root permission for the worker. Disk listing still runs.</p>' +
+    restartBtn +
+    `<button type="button" class="btn ghost" id="priv-probe">${probeLabel}</button>` +
+    `<p class="priv-err" id="priv-err"${state.privilegedProbe ? '' : ' hidden'}>${
+      state.privilegedProbe ? 'Hardware scan authorized (read-only).' : ''
+    }</p>`;
+  const button = document.getElementById('priv-restart');
   button?.addEventListener('click', async () => {
     const errEl = document.getElementById('priv-err');
+    if (state.busy || state.awaitingWipe || button?.getAttribute('aria-disabled') === 'true') return;
     if (button) button.setAttribute('aria-disabled', 'true');
     if (errEl) {
       errEl.hidden = false;
@@ -145,6 +158,38 @@ function renderPrivilege(api) {
     if (!ack?.ok && errEl) {
       errEl.hidden = false;
       errEl.textContent = ack?.error || 'Could not start the password prompt.';
+    }
+  });
+  const probeBtn = document.getElementById('priv-probe');
+  probeBtn?.addEventListener('click', async () => {
+    const errEl = document.getElementById('priv-err');
+    if (state.busy || state.awaitingWipe || probeBtn.getAttribute('aria-disabled') === 'true') return;
+    probeBtn.setAttribute('aria-disabled', 'true');
+    if (errEl) {
+      errEl.hidden = false;
+      errEl.textContent = 'Waiting for the password prompt.';
+    }
+    let ack;
+    try {
+      ack = await api.probePrivileged();
+    } catch (err) {
+      ack = { ok: false, error: String(err?.message || err) };
+    }
+    probeBtn.removeAttribute('aria-disabled');
+    if (ack?.ok) {
+      state.privilegedProbe = true;
+      probeBtn.textContent = 'Refresh hardware scan';
+      if (errEl) {
+        errEl.hidden = false;
+        errEl.textContent = 'Hardware scan authorized (read-only).';
+      }
+      if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+        window.dispatchEvent(new Event('hashchange'));
+      }
+    } else if (errEl) {
+      state.privilegedProbe = false;
+      errEl.hidden = false;
+      errEl.textContent = ack?.error || 'Could not authorize hardware scan.';
     }
   });
 }
@@ -182,6 +227,8 @@ export async function initShell(api) {
     if (s.core_version && s.core_version !== 'unknown') {
       state.coreVersion = s.core_version;
     }
+    const restart = document.getElementById('priv-restart');
+    if (restart) restart.disabled = state.busy;
     renderRunChip();
     renderCore();
     bus.emit('state', { ...state });

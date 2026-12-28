@@ -53,14 +53,14 @@ docs/SPEC.md is the authoritative behavior spec.
 ## Phase 5: Wipe pipeline
 
 - [x] plan.py (paranoid 6 / quick / verify), writer.py (pattern writes,
-      O_DIRECT + fallback, ENOSPC-normal, sampled verify, cancel),
+      O_DIRECT + fallback, ENOSPC refusal, sampled verify, cancel),
       orchestrator.py (safety re-checks, sanitize-log-only monitoring,
-      sanact=0 abort + drain), protocol.py (JSONL), worker.py (root
+      deferred cancellation), protocol.py (JSONL), worker.py (root
       entry, re-validation), worker_spawn.py (pkexec argv, control-dir
       cancel, reader thread)
 - [x] wipeStart/wipeAbort/wipePlan/deviceList/deviceDetail slots; wipe
       logs archived to ~/.local/state/chafftafarian/
-- [x] DRIVES + SANITIZE views (typed DESTROY + kname arming, per-pass
+- [x] DRIVES + SANITIZE views (typed confirmation and exact hardware identities, per-pass
       progress lanes)
 - [x] Gate: fake end-to-end wipe on temp files; cancel mid-write and
       mid-sanitize; sanitize failure propagation; headless worker
@@ -115,9 +115,8 @@ NVMe drive you are willing to destroy:
 2. Build the plan on the scratch drive: dry run only.
 3. Start the wipe, cancel during pass 2: confirm writes stop and the
    summary reports cancelled.
-4. Start again, cancel during sanitize: confirm the abort path:
-   `sudo nvme sanitize-log /dev/nvmeXn1` should show the state leaving
-   in-progress after `--sanact=0`.
+4. Simulate a cancellation while the controller is busy. The monitor
+   must keep watching and prevent later steps.
 5. Full paranoid wipe with verification.
 6. Spot check the result: `sudo dd if=/dev/nvmeXn1 bs=512 count=20 |
    hexdump -C` (all zeros) and compare with the verify pass verdict.

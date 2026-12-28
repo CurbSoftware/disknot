@@ -13,8 +13,11 @@ __pycache__/
 /packaging/cache/
 /packaging/*.AppDir/
 /packaging/*.AppImage
+/packaging/*.flatpak
 /packaging/smoke/
+/packaging/smoke-flatpak/
 /packaging/icon-*.png
+/.flatpak-builder/
 
 # Editors / OS
 .idea/

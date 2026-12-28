@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.curbsoftware.Disknot</id>
+  <name>Disknot</name>
+  <summary>Chaff generator and NVMe drive wipe tool</summary>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="com.curbsoftware">
+    <name>CurbSoftware</name>
+  </developer>
+  <description>
+    <p>
+      Disknot combines deterministic synthetic chaff file generation with
+      safety-checked NVMe drive sanitization and inspection in one Linux
+      desktop application.
+    </p>
+    <p>
+      Hardware probes and wipe operations run through a privileged host helper
+      only when authorized; the graphical interface itself stays unprivileged.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.curbsoftware.Disknot.desktop</launchable>
+  <url type="homepage">https://disknot.curbsoftware.com</url>
+  <url type="bugtracker">https://github.com/CurbSoftware/disknot/issues</url>
+  <categories>
+    <category>System</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.2.0" date="2026-12-28">
+      <description>
+        <p>
+          Corrected NVMe SANICAP and SSTAT decoding, added unprivileged read-only
+          hardware probe authorization, hardened device identity checks before
+          every pass, fixed O_DIRECT buffer handling, and added Flatpak packaging.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

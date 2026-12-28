@@ -1,30 +1,7 @@
-"""nvme.py: parse nvme-cli's identify and sanitize-status output.
+"""Read NVMe identify and status records conservatively.
 
-Decode tables (validated against the nvme-cli documentation; see
-docs/SPEC.md "Sanitize decode tables" for sources and the fixture caveat):
-
-SANICAP (bitfield in id-ctrl; NVMe 2.0 bit order: NVMe 1.4 swapped the
-crypto/overwrite bits, which the SPEC documents as a hardware checklist
-item, not something to guess at runtime):
-  bit 0  block erase supported
-  bit 1  crypto erase supported
-  bit 2  overwrite supported
-
-SANACT (sanitize command action; NVMe spec / current nvme-cli / xnvme):
-  0  abort a running sanitize (bash original; current nvme-cli lists 0 reserved)
-  1  exit failure mode (unused by this app)
-  2  block erase        (the default)
-  3  overwrite
-  4  crypto erase
-
-SSTAT (sanitize status log), bits [2:0] = state of the most recent sanitize:
-  0b000  never sanitized
-  0b001  completed successfully
-  0b010  completed unsuccessfully
-  0b011  in progress
-bit 8 set means the sanitize actually modified the media (global data
-erasure happened): 0x101 = success + media modified, the value a healthy
-block-erase leaves behind. SPROG is a fraction with denominator 65536.
+libnvme types.h defines NVME_CTRL_SANICAP_CES, BES, OWS and nvme_sanitize_sstat.
+Status, never progress alone, determines completion. The CLI reserves action zero.
 """
 
 from __future__ import annotations
@@ -34,8 +11,6 @@ import re
 from .tools import ToolResult
 
 _SANITIZE_ACTIONS = {
-    "abort": 0,
-    "exit-failure": 1,
     "block-erase": 2,
     "overwrite": 3,
     "crypto-erase": 4,
@@ -53,7 +28,7 @@ def sanact_for(action: str) -> int:
 
 
 def sanitize_command(device: str, action: str, *, no_dealloc: bool = False) -> list[str]:
-    """nvme sanitize argv for one action. `abort` maps to SANACT 0."""
+    """Only reviewed, non-reserved actions have an encoding."""
     sanact = sanact_for(action)
     argv = ["nvme", "sanitize", device, f"--sanact={sanact}"]
     if no_dealloc:
@@ -80,8 +55,8 @@ class SanitizeCaps:
     __slots__ = ("block_erase", "crypto_erase", "overwrite")
 
     def __init__(self, raw: int = 0):
-        self.block_erase = bool(raw & 0b001)
-        self.crypto_erase = bool(raw & 0b010)
+        self.block_erase = bool(raw & 0b010)
+        self.crypto_erase = bool(raw & 0b001)
         self.overwrite = bool(raw & 0b100)
 
     @property
@@ -135,14 +110,25 @@ def parse_fna_from_id_ctrl(text: str) -> int:
 
 
 def has_nvme_reset_support(id_ctrl_text: str) -> bool:
-    """Return True if the controller reports either Sanitize support (sanicap != 0)
-    or Format NVM secure erase support (fna cryptographic or user-data erase)."""
-    sanicap = parse_sanicap_from_id_ctrl(id_ctrl_text)
-    if sanicap.supported:
-        return True
-    fna = parse_fna_from_id_ctrl(id_ctrl_text)
-    # Bit 1 = crypto erase format, Bit 2 = cryptographic erase vs all namespaces
-    return bool(fna & 0b110)
+    """Format support is not evidence of Sanitize support."""
+    return parse_sanicap_from_id_ctrl(id_ctrl_text).supported
+
+
+def single_namespace(id_ctrl_text: str) -> bool:
+    """Refuse missing, repeated, shared, virtual or multi-namespace evidence."""
+    fields = {}
+    for line in id_ctrl_text.splitlines():
+        name, sep, raw = line.partition(":")
+        name = name.strip().lower()
+        if name not in ("nn", "cmic"):
+            continue
+        if not sep or name in fields:
+            return False
+        try:
+            fields[name] = int(raw.strip(), 0)
+        except ValueError:
+            return False
+    return fields == {"nn": 1, "cmic": 0}
 
 
 # -- sanitize status log ---------------------------------------------------------
@@ -157,7 +143,7 @@ class SanitizeLog:
 
     @property
     def percent(self) -> float:
-        return self.sprog * 100.0 / 65535.0
+        return 100.0 if self.state == "success" else min(self.sprog * 100.0 / 65536, 99.9)
 
     @property
     def state(self) -> str:
@@ -165,8 +151,9 @@ class SanitizeLog:
         return {
             0b000: "never",
             0b001: "success",
-            0b010: "failed",
-            0b011: "in-progress",
+            0b010: "in-progress",
+            0b011: "failed",
+            0b100: "success",
         }.get(self.sstat & 0b111, "unknown")
 
     @property
@@ -175,10 +162,7 @@ class SanitizeLog:
 
     @property
     def done(self) -> bool:
-        """Poll loop terminator: the state word says the operation ended.
-        (sprog==65535 is the belt to this braces: some firmware parks the
-        progress register at 100% before flipping sstat.)"""
-        return self.state in ("success", "failed", "never") or self.sprog >= 65535
+        return self.state in ("success", "failed")
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"SanitizeLog(sprog={self.sprog}, sstat=0x{self.sstat:x}, state={self.state})"
@@ -198,17 +182,21 @@ _SSTAT_RE = re.compile(
 
 
 def parse_sanitize_log(text: str) -> SanitizeLog:
-    sprog = sstat = 0
+    sprog = sstat = None
     for line in text.splitlines():
         m = _SPROG_RE.match(line)
         if m:
+            if sprog is not None or len(m.group(1)) > 5:
+                return SanitizeLog(0, 7)
             sprog = int(m.group(1))
             continue
         m = _SSTAT_RE.match(line)
         if m:
-            # sstat is printed in hex (with or without the 0x, both stripped
-            # by the regex); nvme-cli has never printed it decimal
+            if sstat is not None or len(m.group(1)) > 4:
+                return SanitizeLog(0, 7)
             sstat = int(m.group(1), 16)
+    if sstat is None or sprog is None or sprog > 65535:
+        return SanitizeLog(0, 7)  # reserved state maps to unknown, never "never sanitized"
     return SanitizeLog(sprog=sprog, sstat=sstat)
 
 

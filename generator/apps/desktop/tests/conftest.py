@@ -45,6 +45,21 @@ def config(tmp_path: Path) -> GenerationConfig:
 
 
 @pytest.fixture(scope="session")
+def _empty_proc_swaps(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    swaps = tmp_path_factory.mktemp("proc") / "swaps"
+    swaps.write_text("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n", encoding="utf-8")
+    return swaps
+
+
+@pytest.fixture(autouse=True)
+def _isolate_proc_swaps(monkeypatch: pytest.MonkeyPatch, _empty_proc_swaps: Path) -> None:
+    """Keep unit tests independent of host /swapfile and zram entries."""
+    from chafftafarian.wipe import safety
+
+    monkeypatch.setattr(safety, "PROC_SWAPS", _empty_proc_swaps)
+
+
+@pytest.fixture(scope="session")
 def world(default_bank: ChaffBank, tmp_path_factory: pytest.TempPathFactory) -> GenerationWorld:
     target = tmp_path_factory.mktemp("world-target")
     return build_world(TEST_SEED, make_config(target), default_bank, estimated_files=60)

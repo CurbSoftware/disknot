@@ -11,10 +11,22 @@ accept both shapes.
 
 from __future__ import annotations
 
+import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
+
+_HOST_TOOLS = frozenset(
+    {"lsblk", "nvme", "findmnt", "smartctl", "hdparm", "wipefs", "blockdev", "umount", "pkexec"}
+)
+
+
+def in_flatpak(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when running inside a Flatpak sandbox."""
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    return Path("/.flatpak-info").is_file() or bool(env_map.get("FLATPAK_ID"))
 
 
 @dataclass(frozen=True)
@@ -37,9 +49,12 @@ class SubprocessToolRunner:
     ASCII but device model strings occasionally carry odd bytes."""
 
     def run(self, argv: list[str], timeout: float | None = None) -> ToolResult:
+        cmd = list(argv)
+        if cmd and in_flatpak() and cmd[0] != "flatpak-spawn" and Path(cmd[0]).name in _HOST_TOOLS:
+            cmd = ["flatpak-spawn", "--host", *cmd]
         try:
             proc = subprocess.run(
-                argv,
+                cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -47,9 +62,9 @@ class SubprocessToolRunner:
                 timeout=timeout,
             )
         except FileNotFoundError:
-            return ToolResult(rc=127, stdout="", stderr=f"{argv[0]}: command not found")
+            return ToolResult(rc=127, stdout="", stderr=f"{cmd[0]}: command not found")
         except subprocess.TimeoutExpired:
-            return ToolResult(rc=124, stdout="", stderr=f"{argv[0]}: timed out")
+            return ToolResult(rc=124, stdout="", stderr=f"{cmd[0]}: timed out")
         return ToolResult(rc=proc.returncode, stdout=proc.stdout or "", stderr=proc.stderr or "")
 
 

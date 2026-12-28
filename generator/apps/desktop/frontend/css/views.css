@@ -645,3 +645,61 @@ select.finput { appearance: none; background-image: none; cursor: pointer; }
 .devrow .dv-meta { font-size: 11px; color: var(--ink-3); flex: 1; }
 .confirmbox { display: flex; gap: 0.8rem; align-items: center; }
 .confirmbox input { flex: 0 1 16rem; }
+
+/* Keep disk identities readable, including long serial numbers and model names. */
+.sn-review { min-inline-size: 0; margin-block: 0; padding: 0; border: 0; }
+.sn-review > legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+input[type=checkbox] { width: 1rem; height: 1rem; accent-color: var(--amber); }
+.sn-drive, .sn-step {
+  display: flex;
+  gap: 0.8rem;
+  align-items: center;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--hairline-soft);
+  border-radius: 4px;
+  background: var(--bg-deep);
+}
+.sn-step { margin-block-end: 0.5rem; }
+.sn-drive .mono { min-inline-size: 8rem; font-size: 0.94rem; }
+.sn-drive .micro, .sn-targets, .kv .mono, .card h3 {
+  overflow-wrap: anywhere;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.sn-drive .micro { font-size: 0.82rem; color: var(--ink-2); }
+.sn-drive .grow { flex: 1; }
+.sn-drive:not(.locked) { cursor: pointer; }
+.sn-drive:has(input:checked) {
+  border-color: var(--hairline-strong);
+  background: var(--amber-a08);
+}
+.sn-drive:focus-within { outline: 2px solid var(--amber); }
+.sn-targets { margin-block: 1rem; line-height: 1.65; }
+#sn-safety .fact { color: var(--ink); font-size: 0.95rem; }
+#sn-safety label { display: block; margin: 1rem 0 0.45rem; }
+#sn-preset-seg { display: flex; gap: 0.4rem; border: 0; overflow: visible; width: 100%; }
+#sn-preset-seg button { min-height: 38px; font-size: 11px; border: 1px solid var(--hairline); }
+#sn-preset-seg button.on { background: var(--amber); color: var(--amber-ink); }
+#sn-preset-seg button:hover { border-color: var(--amber); }
+#sn-run-section { scroll-margin-block: 1.5rem; }
+#sn-cancel-state { padding-block: 0.6rem; }
+.sn-step .btn { padding-inline: 0.85rem; }
+.sn-review .finput { font-size: 0.875rem; min-height: 42px; }
+.sn-review .btn:disabled { cursor: not-allowed; }
+.sn-review [aria-pressed=true] { font-weight: 700; }
+.sn-review .chip { letter-spacing: 0.06em; }
+@media (max-width: 1150px) {
+  .sn-drive { flex-wrap: wrap; gap: 0.5rem; }
+  .sn-drive .micro { order: 2; flex-basis: 100%; margin-left: 1.9rem; }
+  .sn-step { flex-wrap: wrap; }
+  .sn-step > div:first-of-type { order: 2; flex-basis: 100% !important; }
+  .sn-step .micro { margin-left: auto; }
+  .confirmbox { flex-wrap: wrap; }
+}

@@ -13,8 +13,11 @@ The lineage is the point: wipe the drive, then fill it with chaff.
 
 ## Install
 
-Download the AppImage (`disknot-x86_64.AppImage`) from Releases, make it
-executable, run it. Linux only in v1.
+Download either the AppImage (`disknot-<version>-x86_64.AppImage`) or the
+Flatpak bundle (`disknot-<version>-x86_64.flatpak`) from Releases. Linux only.
+
+- **AppImage:** `chmod +x disknot-<version>-x86_64.AppImage && ./disknot-<version>-x86_64.AppImage`
+- **Flatpak:** `flatpak install --user disknot-<version>-x86_64.flatpak && flatpak run com.curbsoftware.Disknot`
 
 Device operations need root; the app asks through pkexec (a system
 password dialog) at the moment an operation starts; the GUI itself never
@@ -63,14 +66,21 @@ python -m http.server -d frontend 8765          # browser mode, then ?mock=1
 uv run chaff generate --target /tmp/x --size 1MiB   # vendored CLI
 ```
 
-Packaging and releases:
+## Packaging and releases
 
-- **Local**: `./package.sh` builds the AppImage end to end and
-  smoke-tests it (same script CI uses).
-- **CI**: `ci.yml` runs on demand only (Actions → ci → Run); pushes to
-  main do not trigger anything.
-- **Releases**: `release.yml` fires on `v*` tags. `git tag v0.1.0 && git
-  push origin v0.1.0` publishes a Release with the AppImage.
+From this directory, `./package.sh` builds the AppImage in a new temporary
+directory. It replaces the previous output only after all smoke checks pass.
+An unavailable builder or a failed check stops the build.
+
+The workflow examples under `generator/.github/workflows/` are nested below
+the repository root. They do not run on pushes or tags in this repository.
+Treat `scripts/publish.sh` at the repository root as a live release operation.
+It can create a new GitHub release. For an existing release it requires both
+expected assets and matching sizes and SHA-256 digests. A difference puts the
+release on hold. Check the version and the original build before proceeding.
+The script refreshes the two local files under `~/projects/published/disknot/`
+only after the release matches. For offline tests, use
+`apps/desktop/tests/test_release_integrity.py` with pytest.
 
 Documentation: docs/SPEC.md (behavior spec, decode tables, safety model),
 PLAN.md (phases and the human-only real-device checklist),

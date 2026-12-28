@@ -11,7 +11,7 @@
 // Keyboard: 1–6 jump exits, Esc broadcasts bus 'escape', arrows roam the nav.
 
 import { api } from './api.js';
-import { bus, initShell } from './shell.js';
+import { bus, initShell, state } from './shell.js';
 
 const ROUTES = [
   { id: 'drives',   exit: '01', label: 'DRIVES',    load: () => import('./views/drives.js') },
@@ -22,7 +22,7 @@ const ROUTES = [
   { id: 'dispatch', exit: '06', label: 'DISPATCH',  load: () => import('./views/dispatch.js') },
 ];
 
-const view = document.getElementById('view');
+let view = document.getElementById('view');
 const nav = document.getElementById('nav');
 
 let cleanup = null;
@@ -66,12 +66,24 @@ function constructionPanel(route) {
 }
 
 async function render() {
+  if (currentId === 'sanitize' && (state.awaitingWipe || state.kind === 'wipe')) {
+    history.replaceState(null, '', '#/sanitize');
+    const notice = document.getElementById('sn-cancel-state');
+    if (notice && !notice.textContent) notice.textContent = 'Stay here until the worker finishes.';
+    document.getElementById('sn-run-section')?.scrollIntoView({ block: 'start' });
+    return;
+  }
   const route = routeFromHash();
   const seq = ++renderSeq;
   currentId = route.id;
   setActiveNav(route.id);
 
   if (cleanup) { try { cleanup(); } catch {} cleanup = null; }
+
+  // Isolate late completions, e.g. a slow scan followed by a keyboard jump.
+  const pending = view.cloneNode(false);
+  view.replaceWith(pending);
+  view = pending;
 
   let mod;
   try {
@@ -83,14 +95,20 @@ async function render() {
 
   if (mod && typeof mod.render === 'function') {
     try {
-      cleanup = (await mod.render(view)) || null;
+      const dispose = await mod.render(pending);
+      if (seq !== renderSeq) {
+        if (typeof dispose === 'function') dispose();
+        return;
+      }
+      cleanup = dispose || null;
     } catch (err) {
+      if (seq !== renderSeq) return;
       console.error(`view ${route.id} failed`, err);
       view.innerHTML =
         `<div class="construction grid-wash">` +
         `<span class="empty-code" aria-hidden="true">${route.exit}</span>` +
-        `<h2>${route.label}: derailed</h2>` +
-        `<p class="micro">${String(err?.message || err)}</p></div>`;
+        `<h2>Could not open ${route.label}</h2>` +
+        '<p class="micro">Check the application log and try again.</p></div>';
       cleanup = null;
     }
   } else {
@@ -102,6 +120,7 @@ async function render() {
   void view.offsetWidth; // restart the reveal
   view.classList.add('view-in');
   view.scrollTop = 0;
+  if (document.activeElement === document.body) view.focus({preventScroll: true});
 
   // viewReady fires once fonts are in and a frame has painted: the
   // screenshot harness waits on it.

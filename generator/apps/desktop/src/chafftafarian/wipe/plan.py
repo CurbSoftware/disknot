@@ -7,7 +7,7 @@ three passes (sanitize, zeros, ones). Quick is sanitize plus final zeros.
 Verification is an optional trailing pass. Sanitize action is block-erase
 by default; crypto-erase (SANACT=4) or overwrite (SANACT=3) when the
 controller reports it and the user asked. Non-NVMe firmware erase uses
-hdparm (sata-*) and is skipped when the drive is frozen.
+hdparm for capability inspection only. Firmware execution is withheld.
 """
 
 from __future__ import annotations
@@ -24,10 +24,15 @@ ESTIMATE_BPS = 200 * 1000 * 1000
 PLANS = ("paranoid", "standard", "quick")
 ACTIONS = NVME_ACTIONS
 
-IN_PROGRESS_NOTE = (
-    "A sanitize is already in progress. Starting this wipe will abort it first "
-    "(sanact=0), then run this plan."
-)
+READBACK_HOLD = "A sampled check requires a preceding zero or one pattern."
+DEVICE_CHAFF_HOLD = "Disk file steps are unavailable. Use the separate file generator."
+ATA_HOLD = "ATA firmware erase is unavailable. Device inspection remains available."
+HELD_STEPS = {
+    "chaff_create": DEVICE_CHAFF_HOLD,
+    "chaff_delete": DEVICE_CHAFF_HOLD,
+    "ata_erase": ATA_HOLD,
+}
+IN_PROGRESS_NOTE = "A sanitize is already in progress. Wait for the controller to finish."
 FROZEN_NOTE = (
     "This drive is frozen. Firmware erase is refused. Power-cycle the drive. "
     "This app will not suspend the machine to thaw it. Overwrite passes still run."
@@ -48,6 +53,7 @@ class WipePlan:
     device: str
     model: str | None
     size_bytes: int
+    serial: str | None = None
     passes: list[Pass] = field(default_factory=list)
     sanitize_supported: bool = True
     blockers: list[str] = field(default_factory=list)
@@ -57,6 +63,7 @@ class WipePlan:
         return {
             "device": self.device,
             "model": self.model,
+            "serial": self.serial,
             "size_bytes": self.size_bytes,
             "passes": [
                 {
@@ -72,6 +79,14 @@ class WipePlan:
             "blockers": self.blockers,
             "notes": self.notes,
         }
+
+
+def verified_sequence(kinds: list[str]) -> bool:
+    return all(
+        index > 0 and kinds[index - 1] in ("zeros", "ones")
+        for index, kind in enumerate(kinds)
+        if kind == "verify"
+    )
 
 
 def resolve_plan_name(plan: str | None, quick: bool) -> str:
@@ -214,6 +229,7 @@ def build_plan(
     out = WipePlan(
         device=dev.path,
         model=dev.model,
+        serial=dev.serial,
         size_bytes=dev.size_bytes,
         sanitize_supported=caps.supported,
     )
@@ -222,6 +238,9 @@ def build_plan(
 
     if last_sanitize_state == "in-progress":
         out.notes.append(IN_PROGRESS_NOTE)
+        out.blockers.append(IN_PROGRESS_NOTE)
+    elif last_sanitize_state in ("unknown", "failed"):
+        out.blockers.append("Check the controller status before continuing.")
 
     if not dev.is_nvme:
         ata_caps = ata or AtaCaps()
@@ -284,6 +303,8 @@ def build_plan(
             "This pass will read a sample of blocks and check they match zeros.",
             write_est // 8,
         )
+    if any((step.action or "").startswith("sata-") for step in out.passes):
+        out.blockers.append(ATA_HOLD)
     return out
 
 
@@ -369,8 +390,8 @@ AVAILABLE_TOOLS = [
         "id": "chaff_create",
         "name": "Create Chaff",
         "desc": (
-            "Format temporary filesystem and fill with realistic synthetic files "
-            "to obscure forensic residue."
+            "Format a temporary filesystem and fill it with synthetic files. "
+            "This step alone cannot establish erasure."
         ),
         "applicable_to": ["all"],
     },
@@ -404,6 +425,7 @@ class TargetPipeline:
     model: str | None
     size_bytes: int
     disk_type: str
+    serial: str | None = None
     steps: list[Step] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -412,6 +434,7 @@ class TargetPipeline:
         return {
             "device": self.device,
             "model": self.model,
+            "serial": self.serial,
             "size_bytes": self.size_bytes,
             "disk_type": self.disk_type,
             "steps": [s.as_dict() for s in self.steps],
@@ -462,6 +485,9 @@ def build_pipeline_for_device(
         supported: bool = True,
         unsupported_reason: str | None = None,
     ) -> None:
+        if kind in HELD_STEPS:
+            supported = False
+            unsupported_reason = HELD_STEPS[kind]
         steps.append(
             Step(
                 n=len(steps) + 1,
@@ -496,9 +522,7 @@ def build_pipeline_for_device(
             add_step(
                 "chaff_delete", "Cleanly delete chaff files and unmount temporary filesystem.", 15
             )
-            add_step(
-                "zeros", "Final overwrite with zeros to leave drive completely clean.", write_est
-            )
+            add_step("zeros", "Final overwrite with zeros.", write_est)
             add_step(
                 "verify", "Read a sample of blocks and check they match zeros.", write_est // 8
             )
@@ -589,9 +613,10 @@ def build_pipeline_for_device(
     elif preset == "quick_wipe":
         if dev.is_nvme and nvme_act:
             add_step("nvme_reset", _sanitize_detail(nvme_act), None, action=nvme_act)
+            notes.append("Controller status only. No sampled read-back pattern is available.")
         else:
             add_step("zeros", "Overwrite with zeros.", write_est)
-        add_step("verify", "Sampled verification.", write_est // 8)
+            add_step("verify", "Sampled verification of zeros.", write_est // 8)
 
     elif preset == "chaff_conceal":
         add_step("zeros", "Overwrite with zeros.", write_est)
@@ -609,9 +634,11 @@ def build_pipeline_for_device(
     return TargetPipeline(
         device=dev.path,
         model=dev.model,
+        serial=dev.serial,
         size_bytes=dev.size_bytes,
         disk_type=dev.disk_type,
         steps=steps,
+        blockers=list(dict.fromkeys(HELD_STEPS[s.kind] for s in steps if s.kind in HELD_STEPS)),
         notes=notes,
     )
 
@@ -625,7 +652,7 @@ def validate_custom_step(
     """Validate a custom user-defined step against the device's actual hardware capabilities."""
     san_caps = caps or SanitizeCaps()
     ata_caps = ata or AtaCaps()
-    kind = str(step_data.get("kind") or "zeros")
+    kind = str(step_data.get("kind") or "")
     n = int(step_data.get("n") or 1)
     detail = str(step_data.get("detail") or "")
     action = step_data.get("action")
@@ -639,12 +666,16 @@ def validate_custom_step(
         if not dev.is_nvme:
             supported = False
             reason = "NVMe Reset is not applicable to non-NVMe devices."
-        elif not dev.has_reset and not san_caps.supported:
+        elif not san_caps.supported:
             supported = False
             reason = "NVMe Reset is not supported by this controller (sanicap=0)."
         else:
             action = action or resolve_sanitize_action(san_caps, "block-erase")
-            detail = detail or _sanitize_detail(action or "block-erase")
+            if action not in NVME_ACTIONS or resolve_sanitize_action(san_caps, action) != action:
+                supported = False
+                reason = "The reviewed hardware method is unavailable."
+            else:
+                detail = _sanitize_detail(action)
 
     elif kind == "ata_erase":
         if dev.is_nvme:
@@ -678,6 +709,9 @@ def validate_custom_step(
         detail = detail or "Overwrite whole disk with 0xFF."
     elif kind == "overwrite_x":
         p_count = options.get("passes", 3)
+        if type(p_count) is not int or p_count != 3:
+            supported = False
+            reason = "This build only supports the three-pass sequence."
         detail = detail or f"Loop {p_count} overwrite passes."
     elif kind == "chaff_create":
         detail = detail or "Format temporary filesystem and populate synthetic decoy files."
@@ -685,7 +719,13 @@ def validate_custom_step(
         detail = detail or "Cleanly delete chaff files and unmount temporary filesystem."
     elif kind == "verify":
         detail = detail or "Sampled read-back verification."
+    else:
+        supported = False
+        reason = "Unknown or missing step. Remove it and review the plan."
 
+    if kind in HELD_STEPS:
+        supported = False
+        reason = HELD_STEPS[kind]
     return Step(
         n=n,
         kind=kind,

@@ -84,6 +84,7 @@ def test_preflight_reports_free_space(api, tmp_path):
 
 
 def test_generation_end_to_end(api, qapp, tmp_path):
+    assert json.loads(api.chaffPreflight(_config(tmp_path)))["ok"]
     ack = json.loads(api.chaffStart(_config(tmp_path)))
     assert ack["ok"], ack
     summary = _wait_summary(api, qapp)
@@ -101,6 +102,7 @@ def test_generation_end_to_end(api, qapp, tmp_path):
 
 
 def test_verify_reports_intact(api, qapp, tmp_path):
+    assert json.loads(api.chaffPreflight(_config(tmp_path)))["ok"]
     ack = json.loads(api.chaffStart(_config(tmp_path)))
     assert ack["ok"]
     summary = _wait_summary(api, qapp)
@@ -128,6 +130,7 @@ def test_cleanup_refuses_non_run_directories(api, tmp_path):
 
 
 def test_cleanup_removes_completed_run(api, qapp, tmp_path):
+    assert json.loads(api.chaffPreflight(_config(tmp_path)))["ok"]
     assert json.loads(api.chaffStart(_config(tmp_path)))["ok"]
     summary = _wait_summary(api, qapp)
     assert summary["ok"]

@@ -3,6 +3,7 @@
 // detailed inspection, multi-drive selection with OS disk protection.
 // Payload shapes: BRIDGE.md (deviceList, deviceDetail).
 
+import { protectedReason, readDevices } from '../drive-state.js';
 import { api } from '../api.js';
 import { state, bus } from '../shell.js';
 import {
@@ -13,8 +14,8 @@ import * as edu from '../content.js';
 export async function render(root) {
   const subs = [];
   let devices = [];
-  let scanError = null;
   let inspecting = null;
+  let scanError = null;
   const selected = new Set(state.pendingDevices || (state.pendingDevice ? [state.pendingDevice] : []));
 
   root.innerHTML = `
@@ -24,7 +25,7 @@ export async function render(root) {
       <span id="dr-chip"></span>
       <span id="dr-sel-chip"></span>
       <span class="grow"></span>
-      ${btn({ label: 'Sanitize Selected Drives', kind: 'danger', id: 'dr-sanitize-sel', disabled: true, tip: 'Open Sanitize pipeline with selected drives' })}
+      ${btn({ label: 'Review selected drives', kind: 'danger', id: 'dr-sanitize-sel', disabled: true, tip: 'Open Sanitize pipeline with selected drives' })}
       ${btn({ label: 'Rescan', kind: 'ghost', id: 'dr-refresh', tip: 'Re-run lsblk, nvme, and capability probes' })}
     </div>
     <div id="dr-list" class="card-grid"></div>
@@ -63,6 +64,7 @@ export async function render(root) {
 
   function diskTypeChip(dev) {
     if (dev.os_disk) return chip('err', 'OS DISK · LOCKED');
+    if (dev.is_nvme && !dev.sanitize) return chip('warn', 'NVME (UNPROBED)');
     const t = dev.disk_type || (dev.is_nvme ? (dev.has_reset ? 'nvme_with_reset' : 'nvme_no_reset') : (dev.rotational ? 'hdd' : 'ssd'));
     if (t === 'nvme_with_reset') return chip('ok', 'NVME (WITH RESET)');
     if (t === 'nvme_no_reset') return chip('warn', 'NVME (NO RESET)');
@@ -73,15 +75,9 @@ export async function render(root) {
   }
 
   function sanitizeChip(dev) {
-    if (!dev.is_nvme) {
-      if (dev.ata) {
-        if (dev.ata.frozen) return raw(chip('err', 'ATA FROZEN'));
-        if (dev.ata.sanitize_block || dev.ata.security_erase) return raw(chip('ok', 'ATA FIRMWARE ERASE'));
-      }
-      return raw(chip('idle', dev.rotational ? 'OVERWRITE ONLY' : 'OVERWRITE / ATA'));
-    }
+    if (!dev.is_nvme) return raw(chip('idle', 'ATA FIRMWARE UNAVAILABLE'));
     const s = dev.sanitize;
-    if (!s) return raw(chip('warn', 'PROBE FAILED'));
+    if (!s) return raw(chip('warn', 'NEEDS ROOT PROBE'));
     if (!s.supported) return raw(chip('warn', 'NO HARDWARE RESET'));
     const methods = [
       s.block_erase && 'BLOCK ERASE',
@@ -93,11 +89,10 @@ export async function render(root) {
 
   function renderList() {
     if (!devices.length) {
-      const reason = scanError || 'Disk scan returned nothing.';
       $('#dr-list').innerHTML = emptyState({
         code: '01',
         headline: 'Could not list disks',
-        guidance: reason,
+        guidance: scanError || 'Disk scan returned nothing.',
       });
       return;
     }
@@ -106,19 +101,19 @@ export async function render(root) {
         `<p class="fact">${esc(edu.partitionIs(p))}</p>`).join('');
 
       const isSel = selected.has(dev.path);
-      const isOs = !!dev.os_disk;
+      const reason = protectedReason(dev);
 
-      const checkbox = isOs
-        ? `<label class="dr-check" title="OS Disk cannot be sanitized" style="opacity:0.6;cursor:not-allowed">
-             <input type="checkbox" disabled> <span class="micro" style="color:var(--danger)">PROTECTED (OS DISK)</span>
+      const checkbox = reason
+        ? `<label class="dr-check" title="This drive cannot be selected" style="cursor:not-allowed">
+             <input type="checkbox" disabled> <span class="micro" style="color:var(--danger)">PROTECTED (${esc(reason.toUpperCase())})</span>
            </label>`
         : `<label class="dr-check" style="display:flex;align-items:center;gap:0.4rem;cursor:pointer">
-             <input type="checkbox" id="dr-chk-${dev.kname}" data-path="${esc(dev.path)}"${isSel ? ' checked' : ''}>
+             <input type="checkbox" id="dr-chk-${dev.kname}" aria-label="Select ${esc(dev.path)} · ${esc(dev.serial)}" data-path="${esc(dev.path)}"${isSel ? ' checked' : ''}>
              <span class="micro">${isSel ? 'SELECTED' : 'SELECT DRIVE'}</span>
            </label>`;
 
-      const singleGo = isOs ? '' : `
-        ${btn({ label: 'Sanitize this drive', kind: 'danger', id: `dr-go-${dev.kname}`,
+      const singleGo = reason ? '' : `
+        ${btn({ label: 'Sanitize this drive…', kind: 'danger', id: `dr-go-${dev.kname}`,
                 tip: 'Open Sanitize pipeline with this drive' })}`;
 
       return card({
@@ -154,8 +149,9 @@ export async function render(root) {
 
     devices.forEach((dev) => {
       $(`#dr-in-${dev.kname}`)?.addEventListener('click', () => inspect(dev));
-      if (!dev.os_disk) {
+      if (!protectedReason(dev)) {
         $(`#dr-go-${dev.kname}`)?.addEventListener('click', () => {
+          state.pendingDriveIdentities = [dev];
           state.pendingDevice = dev.path;
           state.pendingDevices = [dev.path];
           location.hash = '#/sanitize';
@@ -167,18 +163,16 @@ export async function render(root) {
           } else {
             selected.delete(dev.path);
           }
+          const label = e.target.nextElementSibling;
+          if (label) label.textContent = e.target.checked ? 'SELECTED' : 'SELECT DRIVE';
+          state.pendingDriveIdentities = devices.filter((d) => selected.has(d.path));
           state.pendingDevices = Array.from(selected);
           updateSelectionToolbar();
         });
       }
     });
 
-    $('#dr-sanitize-sel')?.addEventListener('click', () => {
-      if (!selected.size) return;
-      state.pendingDevices = Array.from(selected);
-      state.pendingDevice = state.pendingDevices[0] || null;
-      location.hash = '#/sanitize';
-    });
+
   }
 
   async function inspect(dev) {
@@ -233,23 +227,32 @@ export async function render(root) {
     $('#dr-inspect').scrollIntoView({ block: 'nearest' });
   }
 
+  $('#dr-sanitize-sel')?.addEventListener('click', () => {
+    if (!selected.size) return;
+    state.pendingDriveIdentities = devices.filter((d) => selected.has(d.path));
+    state.pendingDevices = Array.from(selected);
+    state.pendingDevice = state.pendingDevices[0];
+    location.hash = '#/sanitize';
+  });
+
   async function refresh() {
-    $('#dr-refresh').setAttribute('aria-disabled', 'true');
-    const listed = await api.deviceList();
-    if (Array.isArray(listed)) {
-      devices = listed;
-      scanError = listed.length ? null : 'Disk scan returned nothing.';
-    } else if (listed && Array.isArray(listed.devices)) {
-      devices = listed.devices;
-      scanError = listed.error || (devices.length ? null : 'Disk scan returned nothing.');
-    } else {
-      devices = [];
-      scanError = 'Disk scan returned nothing.';
-    }
-    // Ensure OS disk cannot be in selected
-    devices.forEach((d) => {
-      if (d.os_disk) selected.delete(d.path);
-    });
+    const rescan = $('#dr-refresh');
+    if (rescan.disabled) return;
+    rescan.disabled = true;
+    rescan.setAttribute('aria-disabled', 'true');
+    // A hot-plug can reuse a kernel path. Invalidate the old selection and
+    // inspect panel before querying, including on error.
+    selected.clear();
+    state.pendingDriveIdentities = null;
+    state.pendingDevice = state.pendingDevices = null;
+    inspecting = null;
+    $('#dr-inspect').innerHTML = '';
+    $('#dr-list').innerHTML = '<p role="status">Scanning attached drives…</p>';
+    updateSelectionToolbar();
+    const scan = await readDevices(api);
+    devices = scan.devices;
+    scanError = scan.error;
+    rescan.disabled = false;
     renderChip();
     renderList();
     $('#dr-refresh').setAttribute('aria-disabled', 'false');
@@ -259,5 +262,5 @@ export async function render(root) {
   subs.push(bus.on('state', renderChip));
   await refresh();
 
-  return () => subs.forEach((off) => off());
+  return () => { inspecting = null; subs.forEach((off) => off()); };
 }

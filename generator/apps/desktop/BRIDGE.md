@@ -41,26 +41,34 @@ time across the whole app.
 ### `QString getBootstrap()`
 
 ```json
-{"core": {"version": "0.1.0", "ready": true},
+{"core": {"version": "0.2.0", "ready": true},
  "tools": {"nvme": "/usr/sbin/nvme", "pkexec": "/usr/bin/pkexec",
            "lsblk": "/usr/bin/lsblk", "findmnt": "/usr/bin/findmnt",
-           "smartctl": "/usr/sbin/smartctl", "hdparm": "/usr/sbin/hdparm"},
+           "smartctl": "/usr/sbin/smartctl", "hdparm": "/usr/sbin/hdparm",
+           "wipefs": "/usr/sbin/wipefs", "blockdev": "/usr/sbin/blockdev"},
  "busy": false, "kind": null, "root": false,
+ "in_flatpak": false, "privileged_probe": false,
  "app_settings": {"allow_non_nvme": false, "default_target": ""}}
 ```
 
 `tools` values are `null` when missing. `default_target` is where runs
 live (set after the first successful generation).
 
+- `QString probePrivileged()` → `{"ok": bool, "error": str|null}`. Runs the
+  headless `--probe-devices` helper via `pkexec` (or `flatpak-spawn --host pkexec`
+  inside Flatpak) to populate read-only NVMe/SMART/ATA inspection data without
+  running the GUI as root. Live `lsblk` and `findmnt` checks always stay live,
+  and the root wipe worker never uses cached probe data.
+
 ### Devices
 
-- `QString deviceList()` → array of devices:
+- `QString deviceList()` → `{"devices": [...], "error": null}`. Failed scans return an empty list and a diagnostic. Each device has this shape.
 
 ```json
 {"kname": "nvme1n1", "path": "/dev/nvme1n1", "type": "disk",
  "transport": "nvme", "size_bytes": 1000204886016,
  "model": "WD_BLACK SN770 1TB", "serial": "…",
- "is_nvme": true, "os_disk": false, "mounted": false, "swap": false,
+ "is_nvme": true, "os_disk": false, "system_verified": true, "ambiguous_scope": false, "mounted": false, "swap": false,
  "mountpoints": [], "partitions": [{"name": "nvme1n1p1",
  "size_bytes": 1, "mountpoints": [], "fstype": "ext4"}],
  "sanitize": {"supported": true, "block_erase": true,
@@ -100,11 +108,10 @@ live (set after the first successful generation).
   `sanitize_action` is `"block-erase"` (default), `"crypto-erase"`,
   `"overwrite"`, `"sata-block-erase"`, `"sata-crypto"`, or
   `"sata-secure-erase"`. NVMe uses the first three (SANACT 2 / 4 / 3).
-  SATA/USB firmware erase uses the `sata-*` values and is gated by
-  `allow_non_nvme`.
+  The legacy `sata-*` actions are retained for compatibility. Firmware execution and device-based synthetic file actions are blocked. The non-NVMe preference cannot bypass those restrictions.
 
 ```json
-{"device": "/dev/nvme1n1", "model": "…", "size_bytes": …,
+{"device": "/dev/nvme1n1", "model": "…", "serial": "…", "size_bytes": …,
  "passes": [{"n": 1, "kind": "sanitize|zeros|ones|verify",
              "detail": "…", "est_s": 5001|null,
              "action": "block-erase"}],
@@ -114,16 +121,11 @@ live (set after the first successful generation).
 
 `blockers` is empty when the plan may proceed.
 
-- `QString wipeStart(config_json)`: config adds `confirm_word`
-  (must be `"DESTROY"`) and `confirm_device` (must equal `device`).
-  Sync ack `{"ok": bool, "error": str|null}`; events then stream on the
-  `wipe`/`wipe.log` channels; a final `wipe.summary` report.
+The current desktop calls `pipelinePresets` with the preset and ordered device list. It then calls `pipelinePlan` with the complete per-drive targets and the explicit unmount choice. Both return global blockers and an ordered `targets` array. Any error, missing target, per-drive blocker or unsupported step disables confirmation.
 
-- `QString wipeAbort()` → `{"ok": bool, "error": …}`; cancellation lands
-  at the next worker checkpoint (write block, pass boundary, or sanitize
-  poll: during NVMe sanitize the worker issues `--sanact=0`). ATA
-  sanitize cannot be aborted from the host: the worker waits, then skips
-  remaining passes.
+`wipeStart` checks the confirmation word, ordered `confirm_devices` and the reviewed path, serial, model and size for every target. Legacy callers must return the same identity fields and `confirm_device`. An acknowledgement only indicates acceptance. The operation stays busy through the final `wipe.summary` message.
+
+`wipeAbort` acknowledges a cancellation request. Controller operations can continue independently. The worker keeps watching and skips later steps. A timeout or unreadable status leaves the hardware outcome unconfirmed.
 
 Worker events on the `wipe` channel (one JSON per line):
 
@@ -132,7 +134,7 @@ Worker events on the `wipe` channel (one JSON per line):
 {"event": "log"|"warning"|"error", "text": "…"}
 {"event": "pass_start", "passno": 2, "kind": "zeros", "detail": "…"}
 {"event": "pass_progress", "passno": 2, "bytes_done": …, "bytes_total": …, "percent": 41.2}
-{"event": "sanitize_progress", "passno": 1, "percent": 63.0, "sstat": 3, "state": "in-progress"}
+{"event": "sanitize_progress", "passno": 1, "percent": 63.0, "sstat": 2, "state": "in-progress"}
 {"event": "verify_progress", "passno": 7, "checked": 12, "of": 67}
 {"event": "done", "ok": true, "cancelled": false, "passes_total": 6,
  "passes_done": [1,2,3,4,5,6], "verify_ok": true, "verify_mismatches": [],
@@ -143,21 +145,27 @@ Worker events on the `wipe` channel (one JSON per line):
 
 ### Chaff
 
-- `QString chaffPreflight(config_json)` → sync, cheap:
-  `{"ok": true, "target_path": …, "free_bytes": …, "requested_bytes": …,
-  "reserve_bytes": …, "estimated_file_count": …, "formats": […],
-  "warnings": […]}`.
+- `QString chaffPreflight(config_json)` tests writability by creating a tiny
+  temporary file exclusively and removing it. Only call it after the user
+  chooses Preflight. The result includes `ok`, `target_path`, `free_bytes`,
+  `requested_bytes`, `projected_remaining_bytes` (above the reserve),
+  `estimated_file_count`, `formats` and `warnings`. Refusals return
+  `{"ok": false, "error": "…"}`. Generate requires the same settings and
+  a fresh successful preview for each attempt. The bridge retains the
+  directory identity and reviewed payload size. It consumes them on the
+  first start attempt. The worker may reduce a dynamic size to respect
+  available space. A larger available size cannot increase the payload.
 - `QString chaffStart(config_json)` → ack; events stream on `chaff`
   (engine events, each carrying `"event": "ProgressUpdated"` etc. plus the
   dataclass fields); human lines on `chaff.log`; final `chaff.summary`
   carrying the `GenerationResult` fields plus `ok`/`cancelled`.
 - `chaffCancel/chaffPause/chaffResume()` → `{"ok": bool, "error": …}`.
 
-Config shape (the core's `dict_to_config` validates; see SPEC §1.2):
+An exact-size example follows SPEC 1.2. For `percent_free`, replace `amount` with `"percent": "1"`. Omit both fields for `fill_until_reserve`.
 
 ```json
-{"target": {"path": "/srv/chaff", "mode": "exact|percent_free|fill_until_reserve",
-            "amount": "10 GiB", "percent": "50", "reserve": "2 GB"},
+{"target": {"path": "/srv/chaff", "mode": "exact",
+            "amount": "16 MiB", "reserve": "2 GB"},
  "profile": "realistic-desktop", "seed": 0,
  "directory_layout": "realistic", "completion": "keep",
  "file_types": {"txt": true}}

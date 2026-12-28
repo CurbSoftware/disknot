@@ -15,6 +15,7 @@
 set -Eeuo pipefail
 
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUTPUT_DIR="${DISKNOT_OUTPUT_DIR:-$PKG_DIR}"
 REPO="$(cd "$PKG_DIR/.." && pwd)"
 DESKTOP_APP="$REPO/apps/desktop"
 VENV_PY="$DESKTOP_APP/.venv/bin/python"
@@ -155,7 +156,7 @@ fetch() {  # fetch <url> <dest>; succeeds or leaves nothing behind
 }
 
 deploy() {  # deploy [extra linuxdeploy args...]; returns nonzero on failure
-  ( cd "$PKG_DIR" && env APPIMAGE_EXTRACT_AND_RUN=1 \
+  ( cd "$BUILD_DIR" && env APPIMAGE_EXTRACT_AND_RUN=1 \
       "$CACHE/linuxdeploy-x86_64.AppImage" --appdir "$APPDIR" "$@" )
 }
 
@@ -172,39 +173,37 @@ download into $CACHE/:
 (chmod +x), then from $PKG_DIR run:
   APPIMAGE_EXTRACT_AND_RUN=1 cache/linuxdeploy-x86_64.AppImage \
     --appdir $APP_NAME.AppDir --output appimage
-Continuing without the AppImage.
+No AppImage was produced. The previous output is unchanged.
 
 TODO
     return 1
   fi
-  rm -f "$PKG_DIR"/*-x86_64.AppImage
 
   # no linuxdeploy --plugin qt: it targets system-Qt builds; PyInstaller
   # already bundles all of Qt here (verified by Control Room's history).
 
   # The desktop entry Name is Disknot, so appimagetool would otherwise
   # write Disknot-x86_64.AppImage. Force the published filename.
-  export LDAI_OUTPUT="$PKG_DIR/$APPIMAGE_FILE"
+  export LDAI_OUTPUT="$BUILD_DIR/$APPIMAGE_FILE"
 
   log "running linuxdeploy"
   deploy --output appimage || die "linuxdeploy failed"
   grep -q QTWEBENGINE_DISABLE_SANDBOX "$APPDIR/AppRun" \
     || die "linuxdeploy replaced our AppRun: check the built image"
 
-  local produced appimage="$PKG_DIR/$APPIMAGE_FILE"
-  if [[ ! -f "$appimage" ]]; then
-    produced="$(find "$PKG_DIR" -maxdepth 1 -name '*-x86_64.AppImage' -print -quit)"
-    [[ -n "$produced" ]] || die "linuxdeploy reported success but produced no AppImage"
-    mv "$produced" "$appimage"
+  local fallback="$BUILD_DIR/Disknot-x86_64.AppImage" appimage="$BUILD_DIR/$APPIMAGE_FILE"
+  if [[ -e "$fallback" ]]; then
+    [[ ! -e "$appimage" ]] || die "linuxdeploy produced two different image names"
+    mv -T -- "$fallback" "$appimage"
   fi
-  printf 'AppImage: %s  (%s)\n' "$appimage" "$(du -h "$appimage" | cut -f1)"
+  [[ -f "$appimage" && -s "$appimage" && -x "$appimage" && ! -L "$appimage" ]] \
+    || die "linuxdeploy did not produce an executable AppImage"
 }
 
 # --- post-build smoke -------------------------------------------------------------
 
 smoke() {
-  local appimage="$PKG_DIR/$APPIMAGE_FILE"
-  [[ -f "$appimage" ]] || { echo "SMOKE: skipped (no AppImage)" >&2; return 0; }
+  local appimage="$BUILD_DIR/$APPIMAGE_FILE"
   log "smoke: --selftest-wipe-plan"
   "$appimage" --appimage-extract-and-run --selftest-wipe-plan \
     || die "AppImage selftest failed"
@@ -224,12 +223,16 @@ smoke() {
 }
 
 main() {
+  # Use a fresh directory so stale images cannot pass today's smoke checks.
+  BUILD_DIR="$(mktemp -d "$OUTPUT_DIR/.disknot-build-XXXXXXXX")"
+  trap 'rm -rf -- "$BUILD_DIR"' EXIT
   render_icon
   build_bundle
   assemble_appdir
-  run_linuxdeploy || true
+  run_linuxdeploy
   smoke
-  log "done"
+  mv -T -- "$BUILD_DIR/$APPIMAGE_FILE" "$OUTPUT_DIR/$APPIMAGE_FILE"
+  log "AppImage: $OUTPUT_DIR/$APPIMAGE_FILE"
 }
 
 main

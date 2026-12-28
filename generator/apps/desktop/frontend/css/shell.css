@@ -197,3 +197,20 @@
   #nav a .label { font-size: 0.7rem; letter-spacing: 0; }
   #nav a .key-hint { display: none; }
 }
+
+/* Keep the status bar in its own row when the permissions banner is hidden. */
+#view { grid-row: 2; }
+#statusbar { grid-row: 3; }
+#priv-banner p { flex: 1 1 18rem; font-size: 0.9rem; line-height: 1.5; }
+#priv-banner button { font-size: 10px; white-space: normal; }
+#nav a:focus-visible { outline-offset: -3px; }
+#wordmark { font-size: 1.45rem; }
+@media (max-width: 1150px) {
+  #app { grid-template-columns: 188px minmax(0, 1fr); --gutter: 1.6rem; }
+  #view { padding-block-start: 1.5rem; }
+  #sb-clock, #sidebar-foot { display: none; }
+  #statusbar { gap: 0.6rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #view.view-in { animation: none; }
+}
