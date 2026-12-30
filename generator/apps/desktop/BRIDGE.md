@@ -41,7 +41,7 @@ time across the whole app.
 ### `QString getBootstrap()`
 
 ```json
-{"core": {"version": "0.2.0", "ready": true},
+{"core": {"version": "0.2.1", "ready": true},
  "tools": {"nvme": "/usr/sbin/nvme", "pkexec": "/usr/bin/pkexec",
            "lsblk": "/usr/bin/lsblk", "findmnt": "/usr/bin/findmnt",
            "smartctl": "/usr/sbin/smartctl", "hdparm": "/usr/sbin/hdparm",

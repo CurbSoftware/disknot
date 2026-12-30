@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[4]
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 TAG = f"v{VERSION}"
 IMAGE = f"disknot-{VERSION}-x86_64.AppImage"
 FLATPAK = f"disknot-{VERSION}-x86_64.flatpak"

@@ -11,9 +11,9 @@ from chafftafarian.worker_spawn import real_appimage_path, relaunch_argv
 
 
 def test_mount_path_is_rejected(tmp_path):
-    image = tmp_path / "disknot-0.2.0-x86_64.AppImage"
+    image = tmp_path / "disknot-0.2.1-x86_64.AppImage"
     image.write_bytes(b"fake")
-    mount = "/tmp/.mount_Disknot/disknot-0.2.0-x86_64.AppImage"
+    mount = "/tmp/.mount_Disknot/disknot-0.2.1-x86_64.AppImage"
     found = real_appimage_path(
         {"APPIMAGE": mount, "ARGV0": str(image), "OWD": str(tmp_path)},
     )
@@ -22,7 +22,7 @@ def test_mount_path_is_rejected(tmp_path):
 
 
 def test_relaunch_argv_uses_the_real_image(tmp_path):
-    image = tmp_path / "disknot-0.2.0-x86_64.AppImage"
+    image = tmp_path / "disknot-0.2.1-x86_64.AppImage"
     image.write_bytes(b"fake")
     argv = relaunch_argv({"APPIMAGE": str(image), "OWD": str(tmp_path)})
     assert argv[0].endswith("pkexec")

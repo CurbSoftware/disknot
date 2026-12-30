@@ -22,7 +22,7 @@ def _version_from_pyproject() -> str:
 
 def test_version_matches_pyproject_and_package():
     version = _version_from_pyproject()
-    assert version == "0.2.0"
+    assert version == "0.2.1"
     assert __version__ == version
     assert f"disknot-{__version__}-x86_64.AppImage" == f"disknot-{version}-x86_64.AppImage"
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Disknot wipe script
-# Version: 2.2.0
+# Version: 2.3.0
 #
 # WARNING: This script will PERMANENTLY DESTROY all data on the specified drive!
 #
@@ -165,9 +165,127 @@ monitor_sanitize() {
     done
 }
 
+# Helper to unmount all mounted partitions on the target drive (deepest mountpoints first)
+unmount_drive_partitions() {
+    local drive=$1
+    local lsblk_out
+    if ! lsblk_out=$(lsblk -ln -o PATH,MOUNTPOINT "$drive" 2>/dev/null); then
+        print_error "Failed to query mountpoints for '$drive'."
+        return 1
+    fi
+
+    local path mp
+    while IFS=$'\t' read -r path mp; do
+        [[ -n "$mp" ]] || continue
+        if ! umount "$mp"; then
+            print_error "Failed to unmount '$mp' ($path) on $drive."
+            return 1
+        fi
+    done < <(
+        printf '%s\n' "$lsblk_out" \
+            | awk 'NF>=2 {p=$1; sub(/^[^[:space:]]+[[:space:]]+/, ""); print length($0) "\t" p "\t" $0}' \
+            | sort -rn \
+            | cut -f2-
+    )
+
+    sync
+    sleep 1
+
+    local remaining
+    remaining=$(lsblk -ln -o MOUNTPOINT "$drive" 2>/dev/null | grep -E '[^[:space:]]' || true)
+    if [[ -n "$remaining" ]]; then
+        print_error "Drive '$drive' still has mounted partitions:"
+        printf '%s\n' "$remaining" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Helper to overwrite every byte of the target drive with zeros or ones (0xFF)
+write_pattern() {
+    local drive=$1
+    local pattern=$2
+    local drive_size=$3
+
+    if [[ "$pattern" != "zeros" && "$pattern" != "ones" ]]; then
+        print_error "Unsupported overwrite pattern: '$pattern'"
+        return 1
+    fi
+    if [[ ! "$drive_size" =~ ^[0-9]+$ ]] || (( drive_size <= 0 )); then
+        print_error "Invalid drive size '$drive_size' for '$drive'."
+        return 1
+    fi
+
+    local sector_size
+    sector_size=$(blockdev --getss "$drive" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ ! "$sector_size" =~ ^[0-9]+$ ]] || (( sector_size <= 0 || 1048576 % sector_size != 0 )); then
+        sector_size=512
+    fi
+
+    local full_mb=$(( drive_size / 1048576 ))
+    local rem=$(( drive_size % 1048576 ))
+    local dd_rc=0
+
+    if (( full_mb > 0 )); then
+        if [[ "$pattern" == "zeros" ]]; then
+            dd if=/dev/zero of="$drive" bs=1M count="$full_mb" \
+                iflag=fullblock oflag=direct conv=fsync,notrunc status=progress
+            dd_rc=$?
+        else
+            LC_ALL=C tr '\000' '\377' < /dev/zero \
+                | dd of="$drive" bs=1M count="$full_mb" \
+                    iflag=fullblock oflag=direct conv=fsync,notrunc status=progress
+            dd_rc=${PIPESTATUS[1]}
+        fi
+        if (( dd_rc != 0 )); then
+            print_error "Overwrite ($pattern, main body) failed with exit code $dd_rc."
+            return "$dd_rc"
+        fi
+    fi
+
+    if (( rem > 0 )); then
+        local offset=$(( full_mb * 1048576 ))
+        if (( rem % sector_size == 0 )); then
+            local seek_sectors=$(( offset / sector_size ))
+            local count_sectors=$(( rem / sector_size ))
+            if [[ "$pattern" == "zeros" ]]; then
+                dd if=/dev/zero of="$drive" bs="$sector_size" \
+                    seek="$seek_sectors" count="$count_sectors" \
+                    iflag=fullblock oflag=direct conv=fsync,notrunc status=none
+                dd_rc=$?
+            else
+                LC_ALL=C tr '\000' '\377' < /dev/zero \
+                    | dd of="$drive" bs="$sector_size" \
+                        seek="$seek_sectors" count="$count_sectors" \
+                        iflag=fullblock oflag=direct conv=fsync,notrunc status=none
+                dd_rc=${PIPESTATUS[1]}
+            fi
+        else
+            if [[ "$pattern" == "zeros" ]]; then
+                dd if=/dev/zero of="$drive" bs=1 \
+                    seek="$offset" count="$rem" \
+                    iflag=fullblock conv=fsync,notrunc status=none
+                dd_rc=$?
+            else
+                LC_ALL=C tr '\000' '\377' < /dev/zero \
+                    | dd of="$drive" bs=1 \
+                        seek="$offset" count="$rem" \
+                        iflag=fullblock conv=fsync,notrunc status=none
+                dd_rc=${PIPESTATUS[1]}
+            fi
+        fi
+        if (( dd_rc != 0 )); then
+            print_error "Overwrite ($pattern, tail $rem bytes) failed with exit code $dd_rc."
+            return "$dd_rc"
+        fi
+    fi
+
+    return 0
+}
+
 # --- Main Script Logic ---
 main() {
-    echo "NVMe Secure Wipe Script v2.2.0"
+    echo "NVMe Secure Wipe Script v2.3.0"
     echo "Paranoid multi-pass drive sanitization tool"
     echo
 
@@ -197,6 +315,13 @@ main() {
         exit 1
     fi
 
+    local dev_type
+    dev_type=$(lsblk -d -n -o TYPE "$DRIVE" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
+    if [[ "$dev_type" == "part" ]]; then
+        print_error "Refusing to wipe '$DRIVE': target is a partition, not a whole disk."
+        exit 1
+    fi
+
     refuse_if_system_disk "$DRIVE"
 
     # Check for Sanitize support BEFORE asking for confirmation
@@ -216,7 +341,14 @@ main() {
     fi
 
     local drive_size
-    drive_size=$(lsblk -b -n -d -o SIZE "$DRIVE" 2>/dev/null | head -1)
+    drive_size=$(blockdev --getsize64 "$DRIVE" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ ! "$drive_size" =~ ^[0-9]+$ ]] || (( drive_size <= 0 )); then
+        drive_size=$(lsblk -b -n -d -o SIZE "$DRIVE" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
+    fi
+    if [[ ! "$drive_size" =~ ^[0-9]+$ ]] || (( drive_size <= 0 )); then
+        print_error "Could not determine valid byte size for '$DRIVE'."
+        exit 1
+    fi
     local drive_size_gb=$((drive_size / 1024 / 1024 / 1024))
     local drive_size_tb
     drive_size_tb=$(awk "BEGIN {printf \"%.1f\", $drive_size_gb / 1024}")
@@ -249,19 +381,21 @@ main() {
     echo
 
     print_status "Unmounting all partitions on $DRIVE..."
-    umount "${DRIVE}"* &>/dev/null || true
-    sync
-    sleep 2
+    if ! unmount_drive_partitions "$DRIVE"; then
+        exit 1
+    fi
 
     # --- PASS 1: First Sanitize ---
     if [ "$SANITIZE_SUPPORTED" -eq 1 ]; then
         print_pass "1/6" "NVMe Sanitize (First Hardware Erase)"
         print_status "Starting Block Erase sanitize operation (--sanact=2)..."
-        if sudo nvme sanitize "$DRIVE" --sanact=2; then
-            sleep 2
-            monitor_sanitize "$DRIVE"
-        else
+        if ! nvme sanitize "$DRIVE" --sanact=2; then
             print_error "Failed to start NVMe Sanitize. Check drive status."
+            exit 1
+        fi
+        sleep 2
+        if ! monitor_sanitize "$DRIVE"; then
+            exit 1
         fi
     else
         print_pass "1/6" "NVMe Sanitize (SKIPPED)"
@@ -272,21 +406,27 @@ main() {
     # --- PASS 2: Write Zeros (First) ---
     print_pass "2/6" "Overwrite with Zeros (First Pass)"
     print_status "Writing zeros to entire drive..."
-    sudo dd if=/dev/zero of="$DRIVE" bs=1M status=progress conv=fsync oflag=direct || print_warning "dd command for pass 2 finished with a non-zero exit code."
+    if ! write_pattern "$DRIVE" zeros "$drive_size"; then
+        exit 1
+    fi
     print_success "First zero-write pass completed."
     echo
 
     # --- PASS 3: Write Ones (0xFF) ---
     print_pass "3/6" "Overwrite with Ones (0xFF Pattern)"
     print_status "Writing ones (0xFF) to entire drive..."
-    tr '\000' '\377' < /dev/zero | sudo dd of="$DRIVE" bs=1M status=progress conv=fsync oflag=direct || print_warning "dd command for pass 3 finished with a non-zero exit code."
+    if ! write_pattern "$DRIVE" ones "$drive_size"; then
+        exit 1
+    fi
     print_success "Ones-write pass completed."
     echo
 
     # --- PASS 4: Write Zeros (Second) ---
     print_pass "4/6" "Overwrite with Zeros (Second Pass)"
     print_status "Writing zeros to entire drive again..."
-    sudo dd if=/dev/zero of="$DRIVE" bs=1M status=progress conv=fsync oflag=direct || print_warning "dd command for pass 4 finished with a non-zero exit code."
+    if ! write_pattern "$DRIVE" zeros "$drive_size"; then
+        exit 1
+    fi
     print_success "Second zero-write pass completed."
     echo
 
@@ -294,11 +434,13 @@ main() {
     if [ "$SANITIZE_SUPPORTED" -eq 1 ]; then
         print_pass "5/6" "NVMe Sanitize (Second Hardware Erase)"
         print_status "Starting second Block Erase sanitize operation..."
-        if sudo nvme sanitize "$DRIVE" --sanact=2; then
-            sleep 2
-            monitor_sanitize "$DRIVE"
-        else
+        if ! nvme sanitize "$DRIVE" --sanact=2; then
             print_error "Failed to start second NVMe Sanitize. Check drive status."
+            exit 1
+        fi
+        sleep 2
+        if ! monitor_sanitize "$DRIVE"; then
+            exit 1
         fi
     else
         print_pass "5/6" "NVMe Sanitize (SKIPPED)"
@@ -309,7 +451,9 @@ main() {
     # --- PASS 6: Final Zero Write ---
     print_pass "6/6" "Final Overwrite with Zeros"
     print_status "Writing zeros to entire drive (final pass)..."
-    sudo dd if=/dev/zero of="$DRIVE" bs=1M status=progress conv=fsync oflag=direct || print_warning "dd command for pass 6 finished with a non-zero exit code."
+    if ! write_pattern "$DRIVE" zeros "$drive_size"; then
+        exit 1
+    fi
     print_success "Final zero-write pass completed."
     echo
 
@@ -339,5 +483,7 @@ main() {
     echo
 }
 
-# Run the main function with all provided arguments
-main "$@"
+# Run the main function only when executed directly (so tests can source helpers)
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

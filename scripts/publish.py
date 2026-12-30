@@ -1,4 +1,4 @@
-"""Verify Disknot's two release files before replacing the local publication copies."""
+"""Verify Disknot's three release files before replacing the local publication copies."""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def verify(release: dict | None, expected: dict[str, tuple[int, str]]) -> None:
 
 
 def install(files: list[Path], dest: Path) -> None:
-    """Back up both managed files before replacing either. Leave unrelated files alone."""
+    """Back up all managed files before replacing any. Leave unrelated files alone."""
     dest.mkdir(exist_ok=True)
     backup = Path(tempfile.mkdtemp(prefix=".previous-", dir=dest))
     changed = []

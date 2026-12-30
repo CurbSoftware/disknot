@@ -47,7 +47,7 @@ const TOOLS = {
 };
 
 const BOOTSTRAP = {
-  core: { version: '0.2.0', ready: true },
+  core: { version: '0.2.1', ready: true },
   tools: { ...TOOLS },
   busy: false,
   kind: null,
@@ -200,7 +200,7 @@ let timers = [];
 function setState(patch) {
   Object.assign(state, patch);
   emit('stateChanged', { busy: state.busy, kind: state.kind, started: state.started,
-                         core_version: '0.2.0', tools: { ...TOOLS } });
+                         core_version: '0.2.1', tools: { ...TOOLS } });
 }
 
 const line = (channel, text) => emit('lineReady', { channel, text });

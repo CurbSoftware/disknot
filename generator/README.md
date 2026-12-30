@@ -75,10 +75,10 @@ An unavailable builder or a failed check stops the build.
 The workflow examples under `generator/.github/workflows/` are nested below
 the repository root. They do not run on pushes or tags in this repository.
 Treat `scripts/publish.sh` at the repository root as a live release operation.
-It can create a new GitHub release. For an existing release it requires both
+It can create a new GitHub release. For an existing release it requires all three
 expected assets and matching sizes and SHA-256 digests. A difference puts the
 release on hold. Check the version and the original build before proceeding.
-The script refreshes the two local files under `~/projects/published/disknot/`
+The script refreshes the three local files under `~/projects/published/disknot/`
 only after the release matches. For offline tests, use
 `apps/desktop/tests/test_release_integrity.py` with pytest.
 
